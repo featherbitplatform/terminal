@@ -102,6 +102,7 @@ mod layout;
 mod memory;
 mod move_watch;
 mod net;
+mod output_log;
 mod pacing;
 mod palette;
 mod pane_actions;

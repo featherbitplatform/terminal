@@ -1,0 +1,687 @@
+//! Per-pane output logging, the app's side: the action, the save dialog, the state saying
+//! which panes log to which file, the notice under the tab bar, and what quitting waits for.
+//!
+//! `fbterm_term`'s `log` module does the writing; this module decides which pane logs where
+//! and reports what the writer says. Nothing a program prints starts, stops or redirects a
+//! log: only the user's action, tab menu, Settings scrollback change or quit does.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use fbterm_term::{
+    ExportFormat, LogEnded, LogError, LogHandle, SharedTerminal, start_log, wait_all_logs,
+};
+use iced::widget::{button, container, row, text};
+use iced::{Alignment, Color, Element, Length, Padding, Task, window};
+
+use crate::app::{App, Delivered, Message};
+use crate::export::{ExportNotice, NoticeKind};
+use crate::layout::PaneId;
+use crate::theme::{Tokens, UI_FONT};
+use crate::ui::{ICON_X, icon};
+
+/// How long a quit waits for every running log to finish its final flush before exiting
+/// anyway. This is the one accepted wait on the UI thread, and only at quit (see
+/// [`App::finish_logs`]).
+pub(crate) const LOG_FLUSH_WAIT: Duration = Duration::from_secs(2);
+
+/// The one file-type filter the log dialog offers: `.txt` (plain) or `.ansi` (colors), the
+/// extension of the name deciding the format as in [`fbterm_term::ExportFormat`]. Gzip names
+/// [`fbterm_term::start_log`] itself refuses: a compressed live log reads as nothing until it
+/// finishes, and a crash would leave a broken file.
+pub const LOG_FILTER_LABEL: &str = "Text (.txt, .ansi)";
+pub const LOG_FILTER_EXTENSIONS: [&str; 2] = ["txt", "ansi"];
+
+/// The Save dialog's title. Rows that open a dialog carry the ellipsis in their own lists
+/// (the palette row, the keyboard settings), as the export rows do.
+const DIALOG_TITLE: &str = "Log output to file";
+
+/// What the action and its palette row read while the focused pane logs: pressing it then
+/// stops that pane instead of asking for a file.
+pub const STOP_LABEL: &str = "Stop logging output";
+
+/// What the log dialog's task and the writer thread report back. [`LogHandle`] and
+/// [`LogEnded`] are one-use values that are not `Clone`, so `Message` carries them in a
+/// [`Delivered`], exactly as the export messages carry the terminal.
+#[derive(Debug, Clone)]
+pub enum LogMsg {
+    /// The Save dialog closed: where to write, or `None` when it was cancelled.
+    Chosen {
+        window: window::Id,
+        pane: PaneId,
+        terminal: Delivered<SharedTerminal>,
+        path: Option<PathBuf>,
+    },
+    /// What [`start_log`] said about starting the pane's log. `Ok` is the running log: its
+    /// handle waits on the blocking pool and the writer's report comes back as
+    /// [`LogMsg::Ended`].
+    Started {
+        window: window::Id,
+        pane: PaneId,
+        /// The chosen file, kept for `output_logs` and for the notice on an error.
+        path: PathBuf,
+        started: Delivered<Result<LogHandle, String>>,
+    },
+    /// The writer closed the file, with the error that stopped it, if any.
+    Ended {
+        pane: PaneId,
+        ended: Delivered<LogEnded>,
+    },
+    /// The `X` on the notice.
+    Dismiss,
+}
+
+/// A notice under the tab bar about logging, in the shape the export notices use.
+fn notice(window: window::Id, kind: NoticeKind, text: String) -> ExportNotice {
+    ExportNotice {
+        window,
+        kind,
+        text,
+        path: None,
+    }
+}
+
+/// The notice text for a start that failed: [`LogError`]'s own words, except for the file
+/// that could not be opened: that one has to name the file the dialog chose.
+fn start_text(path: &Path, e: &LogError) -> String {
+    match e {
+        LogError::Io(err) => {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into(),
+            );
+            format!("Could not start logging {name}: {err}")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The save dialog: a sheet on the window (`set_parent`), offering one filter whose two
+/// extensions decide the format through the name, as the export dialog does.
+fn dialog(name: String) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_title(DIALOG_TITLE)
+        .set_file_name(name)
+        .add_filter(LOG_FILTER_LABEL, &LOG_FILTER_EXTENSIONS)
+}
+
+/// Stands in for the [`App::run_blocking`] start whose job panicked, so the pane is left
+/// not logging and the notice says why, instead of the update loop losing the message.
+fn start_fallback(e: String) -> Result<LogHandle, String> {
+    Err(format!("Could not start logging: {e}"))
+}
+
+impl App {
+    /// Whether `pane` is logging right now: the source for menus, the tab icon and the
+    /// palette row, and the state [`Self::toggle_log`] flips.
+    #[allow(dead_code, reason = "menus and the tab icon take it in the next task")]
+    pub(crate) fn pane_logging(&self, pane: PaneId) -> bool {
+        self.output_logs.contains_key(&pane)
+    }
+
+    /// Turn `pane`'s output log on or off (`None`: the focused pane of `wid`'s active tab).
+    /// Logging: end it (the writer flushes the screen rows down to the cursor, closes the
+    /// file, and its [`LogMsg::Ended`] removes the pane). Not logging: ask for a file, then
+    /// start on the writer thread [`start_log`] sets up. A pane with no terminal (a page
+    /// tab's, a never-connected one) is told there is nothing to log; so is every start
+    /// while the scrollback setting is 0, which [`start_log`] itself refuses. What a
+    /// program prints can never reach this: only the action, the tab menu, the palette row
+    /// and (through quit) the app itself do.
+    pub(crate) fn toggle_log(
+        &mut self,
+        wid: Option<window::Id>,
+        pane: Option<PaneId>,
+    ) -> Task<Message> {
+        let Some(wid) = wid else {
+            return Task::none();
+        };
+        let Some(tab) = self.windows.get(&wid).and_then(|w| w.active_tab()) else {
+            return Task::none();
+        };
+        let pane = pane.unwrap_or(tab.focused);
+        let Some(p) = tab.pane(pane) else {
+            return Task::none();
+        };
+        if self.output_logs.contains_key(&pane) {
+            // The user's stop. `stop_log` takes the terminal's own lock, hands the writer
+            // the rows that newly entered history and the screen, and the `Ended` message
+            // (from the wait `Started` set up) removes the pane. A pane already closed
+            // while its log's `Ended` is still on its way has no terminal here; its writer
+            // is finishing anyway.
+            if let Some(term) = p.terminal() {
+                term.lock().stop_log();
+            }
+            return Task::none();
+        }
+        let Some(terminal) = p.terminal().cloned() else {
+            self.log_notice = Some(notice(
+                wid,
+                NoticeKind::Info,
+                "This pane has nothing to log yet.".into(),
+            ));
+            return Task::none();
+        };
+        if self.settings.scrollback_lines == 0 {
+            self.log_notice = Some(notice(
+                wid,
+                NoticeKind::Info,
+                LogError::NoScrollback.to_string(),
+            ));
+            return Task::none();
+        }
+        let name = crate::export::default_file_name(&p.title, chrono::Local::now().naive_local());
+        let terminal = Delivered::new(terminal);
+        // The dialog belongs to the window (a sheet on macOS).
+        window::run(wid, move |w| dialog(name).set_parent(w)).then(move |d| {
+            let terminal = terminal.clone();
+            Task::perform(
+                async move { d.save_file().await.map(|f| f.path().to_path_buf()) },
+                move |path| {
+                    Message::Log(LogMsg::Chosen {
+                        window: wid,
+                        pane,
+                        terminal,
+                        path,
+                    })
+                },
+            )
+        })
+    }
+
+    /// What the dialog answered, what `start_log` said, and what the writer reports at the
+    /// end. The file work is on the blocking pool, never on the UI thread.
+    pub(crate) fn log_msg(&mut self, msg: LogMsg) -> Task<Message> {
+        match msg {
+            LogMsg::Chosen {
+                window,
+                pane,
+                terminal,
+                path,
+            } => {
+                let (Some(path), Some(terminal)) = (path, terminal.take()) else {
+                    // Cancelled, or the pane was closed while the dialog was open.
+                    return Task::none();
+                };
+                let format = ExportFormat::from_path(&path);
+                let path_for_msg = path.clone();
+                self.run_blocking(
+                    move || start_log(&terminal, &path, format).map_err(|e| start_text(&path, &e)),
+                    start_fallback,
+                    move |started| {
+                        Message::Log(LogMsg::Started {
+                            window,
+                            pane,
+                            path: path_for_msg,
+                            started: Delivered::new(started),
+                        })
+                    },
+                )
+            }
+            LogMsg::Started {
+                window,
+                pane,
+                path,
+                started,
+            } => {
+                let Some(started) = started.take() else {
+                    return Task::none();
+                };
+                match started {
+                    Ok(handle) => {
+                        tracing::info!(path = %path.display(), "logging a pane");
+                        self.output_logs.insert(pane, path.clone());
+                        // The handle's wait on the blocking pool is what carries the
+                        // writer's end (a toggle, a Settings scrollback change, the pane's
+                        // close or a write error) back as an `Ended` message.
+                        Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || handle.wait())
+                                    .await
+                                    .unwrap_or_else(|e| LogEnded {
+                                        path,
+                                        error: Some(format!("Could not wait for the log: {e}")),
+                                    })
+                            },
+                            move |ended| {
+                                Message::Log(LogMsg::Ended {
+                                    pane,
+                                    ended: Delivered::new(ended),
+                                })
+                            },
+                        )
+                    }
+                    Err(text) => {
+                        tracing::warn!(error = %text, "a pane log did not start");
+                        self.log_notice = Some(notice(window, NoticeKind::Info, text));
+                        Task::none()
+                    }
+                }
+            }
+            LogMsg::Ended { pane, ended } => {
+                self.output_logs.remove(&pane);
+                let Some(ended) = ended.take() else {
+                    return Task::none();
+                };
+                let Some(error) = ended.error else {
+                    tracing::info!(path = %ended.path.display(), "a pane log is written");
+                    return Task::none();
+                };
+                tracing::warn!(path = %ended.path.display(), error = %error, "a pane log stopped");
+                let Some(window) = self.log_notice_window(pane) else {
+                    return Task::none();
+                };
+                self.log_notice = Some(notice(
+                    window,
+                    NoticeKind::Error,
+                    format!("Logging stopped: {error}"),
+                ));
+                Task::none()
+            }
+            LogMsg::Dismiss => {
+                self.log_notice = None;
+                Task::none()
+            }
+        }
+    }
+
+    /// Which window should report a pane's log ending: the one holding the pane, or (a pane
+    /// closed while its writer was still flushing) the focused terminal window; `None`: no
+    /// terminal window left to show it in.
+    fn log_notice_window(&self, pane: PaneId) -> Option<window::Id> {
+        self.windows
+            .iter()
+            .find_map(|(wid, w)| w.locate(pane).is_some().then_some(*wid))
+            .or_else(|| self.focused_window())
+    }
+
+    /// End every running log and wait at most [`LOG_FLUSH_WAIT`] for the writers to close
+    /// their files, so a quit never cuts off a final flush. Call this before every
+    /// `iced::exit()` (the perf run's is the exception: it quits a measurement with no logs
+    /// open). Panes whose terminals a session task still holds are covered by the wait:
+    /// their logs end as the terminal drops.
+    pub(crate) fn finish_logs(&mut self) {
+        for pane in self
+            .windows
+            .values()
+            .flat_map(|w| &w.tabs)
+            .flat_map(|t| &t.panes)
+        {
+            if let Some(term) = pane.terminal() {
+                term.lock().stop_log();
+            }
+        }
+        if !wait_all_logs(LOG_FLUSH_WAIT) {
+            tracing::warn!("quitting while a pane log was still writing");
+        }
+    }
+}
+
+/// The notice under the tab bar: what stopped or refused logging, with the `X` that clears
+/// it. The same shape as an export notice; a log notice never offers a reveal, because the
+/// file is still open while the log runs.
+pub fn notice_view<'a>(
+    t: &'static Tokens,
+    base: Color,
+    notice: &'a ExportNotice,
+) -> Element<'a, Message> {
+    let line = row![
+        text(notice.text.as_str())
+            .font(UI_FONT)
+            .size(12.5)
+            .color(t.text)
+            .width(Length::Fill)
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .push(
+        button(icon(ICON_X, 12.0, t.text_muted))
+            .on_press(Message::Log(LogMsg::Dismiss))
+            .padding(4)
+            .style(move |_, status| crate::ui::ghost(t, status)),
+    );
+    let tint = match notice.kind {
+        NoticeKind::Done => t.accent_soft,
+        NoticeKind::Info => t.hover,
+        NoticeKind::Error => t.danger_soft,
+    };
+    let banner = container(line)
+        .padding(Padding::from([5.0, 12.0]))
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(tint.into()),
+            ..container::Style::default()
+        });
+    // The tint sits on the chrome's background, so it reads the same at any opacity.
+    container(banner)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(base.into()),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::app::DEFAULT_GRID;
+    use crate::keys::Action;
+    use crate::layout::Side;
+    use crate::palette::PaletteItem;
+    use crate::restore_tests::{paths_with, profile};
+    use crate::settings_window::SettingsMsg;
+    use crate::tabs::{Pane, Tab, WindowState};
+    use fbterm_config::Profile;
+    use parking_lot::Mutex;
+
+    /// A pane with a placeholder terminal of 100 lines of scrollback (as the export
+    /// tests use), titled `title`.
+    fn pane_with_title(p: &Profile, title: &str) -> Pane {
+        let mut pane = Pane::new(p.id, title, None);
+        pane.placeholder = Some(Arc::new(Mutex::new(fbterm_term::Terminal::new(
+            DEFAULT_GRID,
+            100,
+        ))));
+        pane
+    }
+
+    /// An app with one window whose one tab holds `panes`, laid out rightward in order,
+    /// the last one focused; background work runs at once, like the archive tests.
+    fn app_with(p: &Profile, mut panes: Vec<Pane>) -> (App, window::Id, Vec<PaneId>) {
+        let (mut app, _) = App::build(paths_with(std::slice::from_ref(p)), true);
+        app.state_saving_enabled = false;
+        app.blocking_inline = true;
+        let wid = window::Id::unique();
+        let ids: Vec<PaneId> = panes.iter().map(|pane| pane.id).collect();
+        let mut tab = Tab::single(panes.remove(0));
+        for pane in panes {
+            let (prev, at) = (tab.focused, pane.id);
+            tab.layout.split(prev, Side::Right, at);
+            tab.panes.push(pane);
+            tab.focus(at);
+        }
+        let mut w = WindowState::new();
+        w.push(tab);
+        app.windows.clear();
+        app.windows.insert(wid, w);
+        (app, wid, ids)
+    }
+
+    /// A folder of its own for one test's log files (process id and test name), removed
+    /// at the end.
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fbterm-log-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Answer `Chosen` as the dialog's task would (tests never run the app's tasks): with
+    /// the pane's own terminal, so the blocking-pool start runs at once and the `Started`
+    /// message records the log, as it does in the app.
+    fn choose(app: &mut App, wid: window::Id, pane: PaneId, path: PathBuf) {
+        let terminal = app.pane_mut(pane).unwrap().1.terminal().cloned().unwrap();
+        let _ = app.update(Message::Log(LogMsg::Chosen {
+            window: wid,
+            pane,
+            terminal: Delivered::new(terminal),
+            path: Some(path),
+        }));
+    }
+
+    #[test]
+    fn ended_removes_the_pane_and_reports_an_error() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        app.output_logs.insert(a, PathBuf::from("/tmp/logged.txt"));
+        let ended = LogEnded {
+            path: PathBuf::from("/tmp/logged.txt"),
+            error: Some("disk full".into()),
+        };
+        let _ = app.update(Message::Log(LogMsg::Ended {
+            pane: a,
+            ended: Delivered::new(ended),
+        }));
+        assert!(
+            !app.pane_logging(a),
+            "ENDED: the pane stayed in output_logs"
+        );
+        let notice = app
+            .log_notice
+            .clone()
+            .expect("ENDED: no notice after a failed log");
+        assert_eq!(
+            notice.text, "Logging stopped: disk full",
+            "the notice carries the writer's error"
+        );
+        assert_eq!(
+            notice.kind,
+            NoticeKind::Error,
+            "a log stopped by an error is an error"
+        );
+        assert_eq!(notice.window, wid, "the notice shows in the pane's window");
+    }
+
+    #[test]
+    fn toggling_a_logging_pane_stops_it() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        let dir = dir("toggle-stops");
+        let path = dir.join("out.txt");
+        let terminal = app.pane_mut(a).unwrap().1.terminal().cloned().unwrap();
+        terminal.lock().feed(b"one\r\ntwo\r\n");
+        let handle = start_log(&terminal, &path, ExportFormat::Plain).unwrap();
+        // What the Started message does (its wait task is the dialog's chain, which tests
+        // never run).
+        app.output_logs.insert(a, path.clone());
+        let _ = app.update(Message::Shortcut(wid, Action::LogOutput));
+        assert!(
+            terminal.lock().log_path().is_none(),
+            "TOGGLE: the logging pane kept logging"
+        );
+        let ended = handle.wait();
+        assert_eq!(ended.error, None, "the stopped log closed cleanly");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text, "one\ntwo\n",
+            "the stopped log holds what was on screen"
+        );
+        assert!(
+            app.pane_logging(a),
+            "stop alone keeps the entry; Ended removes it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_panes_of_one_tab_log_to_two_files() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(
+            &p,
+            vec![pane_with_title(&p, "first"), pane_with_title(&p, "second")],
+        );
+        let (a, b) = (ids[0], ids[1]);
+        let dir = dir("two-files");
+        choose(&mut app, wid, a, dir.join("first.txt"));
+        choose(&mut app, wid, b, dir.join("second.txt"));
+        assert_eq!(
+            app.output_logs.get(&a),
+            Some(&dir.join("first.txt")),
+            "TWO: the first pane lost its log"
+        );
+        assert_eq!(
+            app.output_logs.get(&b),
+            Some(&dir.join("second.txt")),
+            "TWO: the second pane lost its log"
+        );
+        assert!(
+            dir.join("first.txt").is_file() && dir.join("second.txt").is_file(),
+            "both files were opened"
+        );
+        app.finish_logs();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_moved_pane_keeps_its_log() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(
+            &p,
+            vec![pane_with_title(&p, "first"), pane_with_title(&p, "second")],
+        );
+        let b = ids[1];
+        let dir = dir("moved-keeps");
+        choose(&mut app, wid, b, dir.join("moved.txt"));
+        let _ = app.tile_to_tab(wid, b, 1);
+        assert!(app.pane_logging(b), "MOVED: the moved pane dropped its log");
+        let w = &app.windows[&wid];
+        assert_eq!(w.tabs.len(), 2, "the pane got its own tab");
+        assert_eq!(w.tabs[1].panes[0].id, b, "it is the moved pane, same id");
+        app.finish_logs();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrollback_zero_refuses_and_stops() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(
+            &p,
+            vec![pane_with_title(&p, "first"), pane_with_title(&p, "second")],
+        );
+        let a = ids[0];
+        let term_a = app.pane_mut(a).unwrap().1.terminal().cloned().unwrap();
+        {
+            // Enough lines that some sit in history: the Settings tab asks about a
+            // lowering that would cut them, and a running log has lines to lose.
+            let mut t = term_a.lock();
+            for n in 0..150 {
+                let line = format!("line {n}\r\n");
+                t.feed(line.as_bytes());
+            }
+        }
+        let dir = dir("scrollback-zero");
+        choose(&mut app, wid, a, dir.join("keep.txt"));
+        // A 0 setting refuses a new log.
+        let saved = app.settings.scrollback_lines;
+        assert_ne!(saved, 0, "the test needs a scrollback above 0 to lower");
+        app.settings.scrollback_lines = 0;
+        let _ = app.update(Message::Shortcut(wid, Action::LogOutput));
+        let notice = app
+            .log_notice
+            .clone()
+            .expect("ZERO: 0 scrollback did not refuse a new log");
+        assert_eq!(
+            notice.text, "Logging needs scrollback; set Scrollback lines above 0.",
+            "the refusal is what fbterm-term's start_log itself says"
+        );
+        assert!(
+            !app.pane_logging(app.windows[&wid].active_tab().unwrap().focused),
+            "the refused pane is not logging"
+        );
+        app.log_notice = None; // as if dismissed
+        // The refusal above moved the app's copy only, never through the Settings tab. The
+        // tab opens on the saved value again, and lowering it to 0 there is a real change.
+        app.settings.scrollback_lines = saved;
+        let _ = app.update(Message::Settings(SettingsMsg::Open));
+        let _ = app.update(Message::Settings(SettingsMsg::ScrollbackText("0".into())));
+        let _ = app.update(Message::Settings(SettingsMsg::ScrollbackSubmit));
+        let _ = app.update(Message::Settings(SettingsMsg::ScrollbackApply));
+        assert_eq!(
+            app.settings.scrollback_lines, 0,
+            "the apply took the new value"
+        );
+        assert!(
+            term_a.lock().log_path().is_none(),
+            "the Settings change ended the running log"
+        );
+        let notice = app
+            .log_notice
+            .clone()
+            .expect("ZERO: 0 left no notice for the stopped log");
+        assert_eq!(
+            notice.text, "Logging needs scrollback; set Scrollback lines above 0.",
+            "the stopped notice names the same reason"
+        );
+        // The writer has its report in; the folder goes with the log.
+        fbterm_term::wait_all_logs(LOG_FLUSH_WAIT);
+        let text = std::fs::read_to_string(dir.join("keep.txt")).unwrap();
+        // 100 lines of scrollback behind a 24-row screen keeps the youngest 124 of the 150
+        // fed lines, so "line 100" sat in history when the log started and the backfill
+        // wrote it; "line 149" was on screen when the lowering stopped the log.
+        assert!(text.contains("line 100\n"), "the log kept what history had");
+        assert!(
+            text.contains("line 149\n"),
+            "the stop flush wrote the screen rows"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_palette_row_follows_the_focused_pane() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        let _ = app.open_palette(wid, String::new());
+        let row = |app: &App| {
+            app.palettes[&wid]
+                .ranked_items()
+                .into_iter()
+                .find_map(|item| match item {
+                    PaletteItem::Action {
+                        action: Action::LogOutput,
+                        label,
+                    } => Some(label.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            row(&app),
+            "Log output to file…",
+            "PALETTE: the row names the dialog"
+        );
+        app.output_logs.insert(a, PathBuf::from("/tmp/logged.txt"));
+        app.refresh_palettes();
+        assert_eq!(
+            row(&app),
+            "Stop logging output",
+            "PALETTE: a logging pane gets the stop"
+        );
+    }
+
+    #[test]
+    fn finish_logs_flushes_the_screen() {
+        let p = profile("a");
+        let (mut app, _, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        let dir = dir("finish-flush");
+        let path = dir.join("out.txt");
+        let terminal = app.pane_mut(a).unwrap().1.terminal().cloned().unwrap();
+        {
+            let mut t = terminal.lock();
+            for n in 0..30 {
+                let line = format!("old {n}\r\n");
+                t.feed(line.as_bytes());
+            }
+            // The last line on screen, with no newline: no history line, and the file
+            // gets it only from the stop flush.
+            t.feed(b"tail");
+        }
+        let handle = start_log(&terminal, &path, ExportFormat::Plain).unwrap();
+        app.output_logs.insert(a, path.clone());
+        app.finish_logs(); // what every quit path does before the process ends
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.ends_with("old 29\ntail\n"),
+            "FINISH: the screen at stop time never reached the file"
+        );
+        assert!(text.starts_with("old 0\n"), "the history was written first");
+        let ended = handle.wait(); // finish_logs already waited: the writer has reported
+        assert_eq!(ended.error, None, "the writer closed the file cleanly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

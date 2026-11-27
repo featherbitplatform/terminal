@@ -212,6 +212,8 @@ pub(crate) enum Message {
     Archive(ArchiveMsg),
     /// Exporting a tab to a file.
     Export(crate::export::ExportMsg),
+    /// Logging a pane's output to a file.
+    Log(crate::output_log::LogMsg),
     Prompt(PromptMsg),
     /// The main password dialogs and moving saved secrets.
     Vault(crate::saved_secrets::VaultMsg),
@@ -491,6 +493,11 @@ pub struct App {
     pub(crate) exporting: Option<window::Id>,
     /// The last export's outcome, shown in the window it ran in until dismissed.
     pub(crate) export_notice: Option<crate::export::ExportNotice>,
+    /// The panes logging their output to a file right now, and which file (the source for
+    /// menus, the tab icon and the palette row: see [`crate::output_log`]).
+    pub(crate) output_logs: HashMap<PaneId, PathBuf>,
+    /// The last logging outcome, shown in the window it ran in until dismissed.
+    pub(crate) log_notice: Option<crate::export::ExportNotice>,
     /// A newer release found by the update check (cleared when `check_updates` goes off).
     pub(crate) update_available: Option<crate::update::Available>,
     /// The last theme catalog loaded in this run (kept in memory only, never on disk).
@@ -851,6 +858,8 @@ impl App {
                 .and_then(|v| crate::tooltip::DemoTip::parse(&v.to_string_lossy())),
             exporting: None,
             export_notice: None,
+            output_logs: HashMap::new(),
+            log_notice: None,
             ui_scale: debug_env("FBTERM_SCALE")
                 .and_then(|v| v.to_string_lossy().parse::<f32>().ok())
                 .filter(|s| s.is_finite() && (0.25..=4.0).contains(s))
@@ -1417,6 +1426,9 @@ impl App {
                 if self.export_notice.as_ref().is_some_and(|n| n.window == id) {
                     self.export_notice = None;
                 }
+                if self.log_notice.as_ref().is_some_and(|n| n.window == id) {
+                    self.log_notice = None;
+                }
                 // A dialog that never answers (its window went away) must not block exports;
                 // a write already running finishes and reports nowhere.
                 if self.exporting == Some(id) {
@@ -1465,6 +1477,7 @@ impl App {
             Message::DebugRename(text) => self.debug_rename(text),
             Message::Editor(msg) => self.editor_msg(msg),
             Message::Export(msg) => self.export_msg(msg),
+            Message::Log(msg) => self.log_msg(msg),
             Message::Settings(msg) => self.settings_msg(msg),
             Message::Schemes(msg) => self.schemes_msg(msg),
             Message::FontsScanned(faces) => self.fonts_scanned(&faces),
@@ -1476,6 +1489,7 @@ impl App {
             Message::EditorDuplicated(seq, result) => self.editor_duplicated(seq, result),
             Message::ExitWaitOver => {
                 tracing::warn!("quitting while saved secrets are still being written");
+                self.finish_logs();
                 iced::exit()
             }
             Message::WindowScale(id, s) => {
@@ -1549,6 +1563,7 @@ impl App {
                         Err(e) => eprintln!("screenshot failed: {e}"),
                     }
                 }
+                self.finish_logs();
                 iced::exit()
             }
         }

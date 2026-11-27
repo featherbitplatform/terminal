@@ -55,6 +55,9 @@ pub enum Action {
     RevealConfigFolder,
     /// Save the active tab's text to a file (no chord by default).
     ExportTab,
+    /// Append the focused pane's output to a file the user chose, and stop that again when
+    /// used once more (no chord by default).
+    LogOutput,
     /// Copy the saved password of the active tab's password SSH profile to the clipboard,
     /// as the tab menu's `Copy password` does: Cmd+Shift+K on macOS, Ctrl+Shift+K elsewhere.
     CopyPassword,
@@ -136,7 +139,7 @@ impl ActionGroup {
 
 impl Action {
     /// Every action, in the order the Settings tab lists them.
-    pub const ALL: [Action; 49] = [
+    pub const ALL: [Action; 50] = [
         Action::NewTab,
         Action::CloseTab,
         Action::NextTab,
@@ -152,6 +155,7 @@ impl Action {
         Action::SelectTab(9),
         Action::RenameTab,
         Action::ExportTab,
+        Action::LogOutput,
         Action::CopyPassword,
         Action::Reconnect,
         Action::MergeTab,
@@ -219,6 +223,7 @@ impl Action {
             Self::OpenSettingsFile => "open_settings_file",
             Self::RevealConfigFolder => "reveal_config_folder",
             Self::ExportTab => "export_tab",
+            Self::LogOutput => "log_output",
             Self::CopyPassword => "copy_password",
             Self::RenameTab => "rename_tab",
             Self::Reconnect => "reconnect",
@@ -272,6 +277,7 @@ impl Action {
             Self::OpenSettingsFile => "Open settings file".into(),
             Self::RevealConfigFolder => "Reveal config folder".into(),
             Self::ExportTab => "Export tab to file".into(),
+            Self::LogOutput => "Log output to file\u{2026}".into(),
             Self::CopyPassword => "Copy password".into(),
             Self::RenameTab => "Rename tab".into(),
             Self::Reconnect => "Reconnect".into(),
@@ -304,6 +310,7 @@ impl Action {
             | Self::PrevTab
             | Self::SelectTab(_)
             | Self::ExportTab
+            | Self::LogOutput
             | Self::CopyPassword
             | Self::RenameTab
             | Self::Reconnect
@@ -878,6 +885,7 @@ pub fn default_chord(mac: bool, action: Action) -> Option<Chord> {
         | Action::ImportProfiles
         | Action::DuplicateProfile
         | Action::ExportTab
+        | Action::LogOutput
         | Action::FindInTab
         | Action::MergeTab
         | Action::MoveTile

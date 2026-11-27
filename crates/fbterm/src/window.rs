@@ -192,6 +192,9 @@ fn window_view(app: &App, id: window::Id) -> Element<'_, Message> {
     if let Some(n) = app.export_notice.as_ref().filter(|n| n.window == id) {
         body = body.push(crate::export::notice_view(t, bar_bg, n));
     }
+    if let Some(n) = app.log_notice.as_ref().filter(|n| n.window == id) {
+        body = body.push(crate::output_log::notice_view(t, bar_bg, n));
+    }
     // Only the active tab builds terminal views (one per pane on screen); background tabs
     // render nothing.
     let page = win.active_tab().and_then(|t| t.page);
