@@ -1,5 +1,6 @@
 //! Wrapper around the `feathercritty` emulator grid.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use fbterm_config::Rgb;
@@ -242,6 +243,8 @@ pub struct Terminal {
     /// Bytes fed while `holding`, in order; parsed by the first [`Terminal::resize`] or
     /// [`Terminal::sized`] after its new size and cell pixels are applied.
     pending: Vec<u8>,
+    /// This pane's running output log: `None` when it is not logging (see [`crate::log`]).
+    pub(crate) log: Option<crate::log::Sink>,
     pub(crate) generation: u64,
     /// Calls of [`Terminal::drop_history_cache`] (tests: the read cache itself is not visible
     /// outside feathercritty).
@@ -284,6 +287,7 @@ impl Terminal {
             scrollback_images: false,
             holding: false,
             pending: Vec::new(),
+            log: None,
             generation: 0,
             #[cfg(test)]
             cache_drops: 0,
@@ -430,6 +434,28 @@ impl Terminal {
         self.drop_reannounced_title(seen);
         self.generation += 1;
         before.saturating_sub(self.history_len())
+    }
+
+    /// The scrollback limit the `scrollback_lines` setting chose for the normal screen. Zero
+    /// means no history at all, and an output log then has nothing to write from.
+    pub fn scrollback_limit(&self) -> usize {
+        self.config.scrolling_history
+    }
+
+    /// The file this pane's output log is writing to, or `None` when it is not logging.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log.as_ref().map(|sink| sink.path.as_path())
+    }
+
+    /// End this pane's output log: write the rows that newly entered history, tell the writer
+    /// to close the file, and drop the sink. Plan Task 2's `stop_log` (which also flushes the
+    /// screen rows down to the cursor) replaces this helper.
+    #[cfg(test)]
+    pub(crate) fn finish_log_for_test(&mut self) {
+        crate::log::log_new_rows(self);
+        if let Some(sink) = self.log.take() {
+            let _ = sink.tx.send(crate::log::Batch::Finish);
+        }
     }
 
     /// Compress history lines older than the `keep` newest (`None`: compress nothing, and

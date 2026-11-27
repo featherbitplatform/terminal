@@ -122,8 +122,9 @@ impl From<io::Error> for ExportError {
     }
 }
 
-/// The normal screen's grid: the shown one, or the one behind the alternate screen.
-fn normal_grid(t: &Terminal) -> &Grid<Cell> {
+/// The normal screen's grid: the shown one, or the one behind the alternate screen. The log
+/// reads the same grid ([`crate::log`]).
+pub(crate) fn normal_grid(t: &Terminal) -> &Grid<Cell> {
     if t.mode().contains(TermMode::ALT_SCREEN) {
         t.term.inactive_grid()
     } else {
@@ -149,21 +150,30 @@ fn export_chunked(
     chunk: i64,
     between: &mut dyn FnMut(),
 ) -> Result<ExportSummary, ExportError> {
-    let result = export_rows(terminal, format, out, chunk, between);
+    // The last line to export, fixed before the first read: output that arrives during the
+    // export is new output, not history, and stays out of the file.
+    let end = {
+        let t = terminal.lock();
+        let g = normal_grid(&t);
+        g.scrolled_lines() + g.screen_lines() as i64
+    };
+    let result = export_rows(terminal, format, out, chunk, end, between);
     // The export read every history block: let go of the ones the read cache kept, once.
     terminal.lock().drop_history_cache();
     result
 }
 
-/// The body of [`export_chunked`].
+/// The body of [`export_chunked`]: stable lines `[oldest history line, end)`, locked one chunk
+/// of `chunk` rows at a time.
 fn export_rows(
     terminal: &SharedTerminal,
     format: ExportFormat,
     out: &mut dyn Write,
     chunk: i64,
+    end: i64,
     between: &mut dyn FnMut(),
 ) -> Result<ExportSummary, ExportError> {
-    let (alt_screen, cols, mut next, end) = {
+    let (alt_screen, cols, mut next) = {
         let t = terminal.lock();
         let g = normal_grid(&t);
         let scrolled = g.scrolled_lines();
@@ -171,7 +181,6 @@ fn export_rows(
             t.mode().contains(TermMode::ALT_SCREEN),
             g.columns(),
             scrolled - g.history_size() as i64,
-            scrolled + g.screen_lines() as i64,
         )
     };
     let mut lines = LineWriter::new(format.colors());
@@ -184,17 +193,8 @@ fn export_rows(
             if g.columns() != cols {
                 return Err(ExportError::Resized);
             }
-            let scrolled = g.scrolled_lines();
-            let (top, bottom) = (-(g.history_size() as i64), g.screen_lines() as i64);
             let stop = (next + chunk.max(1)).min(end);
-            for stable in next..stop {
-                let line = stable - scrolled;
-                // Rows that left the scrollback meanwhile are gone.
-                if (top..bottom).contains(&line) {
-                    let line = Line(line as i32);
-                    lines.row(reader.row(g, line), g.wraps(line), cols, &mut buf);
-                }
-            }
+            write_stable_rows(g, &mut lines, &mut reader, cols, next, stop, &mut buf);
             next = stop;
         }
         out.write_all(buf.as_bytes())?;
@@ -206,6 +206,37 @@ fn export_rows(
     lines.finish(&mut buf);
     out.write_all(buf.as_bytes())?;
     Ok(ExportSummary { alt_screen })
+}
+
+/// Format stable lines `from..to` of `grid` into `out` through `lines`, whose wrapping and
+/// style state continues across calls so a chunk boundary, a live batch or the seam between
+/// the log's two phases splits nothing. `cols` is the width the run was planned for. A row
+/// that left the history since then is gone, as an export treats such a row: it is counted
+/// into the returned skip instead of emitted (the log marks skipped rows with a line of its
+/// own).
+pub(crate) fn write_stable_rows(
+    grid: &Grid<Cell>,
+    lines: &mut LineWriter,
+    reader: &mut RowReader<Cell>,
+    cols: usize,
+    from: i64,
+    to: i64,
+    out: &mut String,
+) -> i64 {
+    let scrolled = grid.scrolled_lines();
+    let top = -(grid.history_size() as i64);
+    let bottom = grid.screen_lines() as i64;
+    let mut skipped = 0;
+    for stable in from..to {
+        let line = stable - scrolled;
+        if (top..bottom).contains(&line) {
+            let line = Line(line as i32);
+            lines.row(reader.row(grid, line), grid.wraps(line), cols, out);
+        } else {
+            skipped += 1;
+        }
+    }
+    skipped
 }
 
 /// Export `terminal` to `path` as `format`, gzip-compressed for the `.gz` formats. The file
@@ -250,8 +281,10 @@ pub fn write_file(
 }
 
 /// Turns rows into lines of text: soft-wrapped rows joined, trailing blanks trimmed (with
-/// colors: only blanks that look like nothing), empty lines at the very end left out.
-struct LineWriter {
+/// colors: only blanks that look like nothing), empty lines at the very end left out. The log
+/// formats its rows through this too ([`crate::log`]), which is why it and [`LineWriter::seal`]
+/// are crate-visible.
+pub(crate) struct LineWriter {
     colors: bool,
     /// The logical line being built.
     line: String,
@@ -268,7 +301,7 @@ struct LineWriter {
 }
 
 impl LineWriter {
-    fn new(colors: bool) -> Self {
+    pub(crate) fn new(colors: bool) -> Self {
         Self {
             colors,
             line: String::new(),
@@ -340,9 +373,28 @@ impl LineWriter {
     }
 
     /// End the last line if a wrapped row left it open; drop the empty lines held back.
-    fn finish(&mut self, out: &mut String) {
+    pub(crate) fn finish(&mut self, out: &mut String) {
         if self.open {
             self.end_line(out);
+        }
+    }
+
+    /// Cut the file at a safe point while the line being built stays open: write the empty
+    /// lines held back so none is lost at the cut, and with colors write a reset so no style
+    /// is left open there (and clear the record of the style, so whatever continues the open
+    /// line carries its colors itself). No newline is written for the open line, and its text
+    /// so far goes out, reset if it is styled, when the line ends. The resize hook (plan Task
+    /// 2) cuts the file where a resize moved the stable lines.
+    #[allow(dead_code)] // the resize hook of plan Task 2 calls this
+    pub(crate) fn seal(&mut self, out: &mut String) {
+        for _ in 0..self.empty {
+            out.push('\n');
+        }
+        self.empty = 0;
+        if self.colors && self.style.is_some() {
+            out.push_str("\x1b[0m");
+            self.style = None;
+            self.key = None;
         }
     }
 }
