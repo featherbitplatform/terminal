@@ -496,6 +496,10 @@ pub struct App {
     /// The panes logging their output to a file right now, and which file (the source for
     /// menus, the tab icon and the palette row: see [`crate::output_log`]).
     pub(crate) output_logs: HashMap<PaneId, PathBuf>,
+    /// Panes whose log Save dialog is open: one at a time per pane, so a second row press
+    /// can't queue a second file for it (see [`App::toggle_log`], and the same guard the
+    /// export dialog keeps in `exporting`).
+    pub(crate) log_dialogs: HashSet<PaneId>,
     /// The last logging outcome, shown in the window it ran in until dismissed.
     pub(crate) log_notice: Option<crate::export::ExportNotice>,
     /// A newer release found by the update check (cleared when `check_updates` goes off).
@@ -859,6 +863,7 @@ impl App {
             exporting: None,
             export_notice: None,
             output_logs: HashMap::new(),
+            log_dialogs: HashSet::new(),
             log_notice: None,
             ui_scale: debug_env("FBTERM_SCALE")
                 .and_then(|v| v.to_string_lossy().parse::<f32>().ok())
@@ -1375,6 +1380,11 @@ impl App {
                 if !self.closing.remove(&id) {
                     self.quitting = true;
                 }
+                // Closing the window ends its panes' logs: stop them under this lock, while
+                // the terminals are alive, so the screen at close time reaches the file now
+                // and not when a session task happens to release its terminal. The writers'
+                // `Ended` messages still remove the panes from `output_logs`.
+                self.stop_window_logs(id);
                 // Dropping the window's tabs closes their sessions and abandons their dials;
                 // its dialogs answer "no".
                 let freed = self
@@ -1434,6 +1444,8 @@ impl App {
                 if self.exporting == Some(id) {
                     self.exporting = None;
                 }
+                // A log dialog of a pane in this window can answer nothing now either.
+                self.log_dialogs.retain(|pane| !gone.contains(pane));
                 if self.focused == Some(id) {
                     self.focused = self.windows.keys().next().copied();
                 }
@@ -1477,7 +1489,19 @@ impl App {
             Message::DebugRename(text) => self.debug_rename(text),
             Message::Editor(msg) => self.editor_msg(msg),
             Message::Export(msg) => self.export_msg(msg),
-            Message::Log(msg) => self.log_msg(msg),
+            Message::Log(msg) => {
+                let changed_logging = matches!(
+                    msg,
+                    crate::output_log::LogMsg::Started { .. }
+                        | crate::output_log::LogMsg::Ended { .. }
+                );
+                let task = self.log_msg(msg);
+                if changed_logging {
+                    // A log started or ended: the palette rows name what pressing does now.
+                    self.refresh_palettes();
+                }
+                task
+            }
             Message::Settings(msg) => self.settings_msg(msg),
             Message::Schemes(msg) => self.schemes_msg(msg),
             Message::FontsScanned(faces) => self.fonts_scanned(&faces),

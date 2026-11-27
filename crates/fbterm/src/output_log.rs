@@ -126,7 +126,8 @@ impl App {
     /// tab's, a never-connected one) is told there is nothing to log; so is every start
     /// while the scrollback setting is 0, which [`start_log`] itself refuses. What a
     /// program prints can never reach this: only the action, the tab menu, the palette row
-    /// and (through quit) the app itself do.
+    /// and (through quit) the app itself do. While a pane's dialog is open another press
+    /// does nothing for it, so one pane never queues two files.
     pub(crate) fn toggle_log(
         &mut self,
         wid: Option<window::Id>,
@@ -139,6 +140,11 @@ impl App {
             return Task::none();
         };
         let pane = pane.unwrap_or(tab.focused);
+        // One Save dialog at a time per pane, as the export dialog guards its window: while
+        // one is open this row answers nothing; its answer starts the log or nothing.
+        if self.log_dialogs.contains(&pane) {
+            return Task::none();
+        }
         let Some(p) = tab.pane(pane) else {
             return Task::none();
         };
@@ -171,6 +177,8 @@ impl App {
         }
         let name = crate::export::default_file_name(&p.title, chrono::Local::now().naive_local());
         let terminal = Delivered::new(terminal);
+        // The dialog is open from here: the guard lifts when it answers (see `log_msg`).
+        self.log_dialogs.insert(pane);
         // The dialog belongs to the window (a sheet on macOS).
         window::run(wid, move |w| dialog(name).set_parent(w)).then(move |d| {
             let terminal = terminal.clone();
@@ -198,10 +206,17 @@ impl App {
                 terminal,
                 path,
             } => {
+                // The dialog answered or was cancelled: this pane may have one again.
+                self.log_dialogs.remove(&pane);
                 let (Some(path), Some(terminal)) = (path, terminal.take()) else {
-                    // Cancelled, or the pane was closed while the dialog was open.
+                    // Cancelled: nothing was opened, and the guard lifts either way.
                     return Task::none();
                 };
+                // The pane closed while the dialog was open: no log starts on its way out,
+                // and because the file opens only below, none appears at its chosen path.
+                if self.pane_mut(pane).is_none() {
+                    return Task::none();
+                }
                 let format = ExportFormat::from_path(&path);
                 let path_for_msg = path.clone();
                 self.run_blocking(
@@ -258,10 +273,14 @@ impl App {
                 }
             }
             LogMsg::Ended { pane, ended } => {
-                self.output_logs.remove(&pane);
                 let Some(ended) = ended.take() else {
                     return Task::none();
                 };
+                // Only the log this report is about loses its entry: a pane that chose a
+                // newer file before the old writer finished keeps its newer one.
+                if self.output_logs.get(&pane) == Some(&ended.path) {
+                    self.output_logs.remove(&pane);
+                }
                 let Some(error) = ended.error else {
                     tracing::info!(path = %ended.path.display(), "a pane log is written");
                     return Task::none();
@@ -292,6 +311,24 @@ impl App {
             .iter()
             .find_map(|(wid, w)| w.locate(pane).is_some().then_some(*wid))
             .or_else(|| self.focused_window())
+    }
+
+    /// End the logs of window `id`'s panes that have one, called before the window is
+    /// dropped (see the `WindowClosed` handling): closing a pane ends its log anyway, but
+    /// only this stop — under the lock, while the terminals are certainly alive — writes
+    /// the screen rows now instead of waiting for a session task to release its terminal.
+    /// The writers' `Ended` messages still remove the panes from `output_logs`.
+    pub(crate) fn stop_window_logs(&mut self, id: window::Id) {
+        let Some(window) = self.windows.get(&id) else {
+            return;
+        };
+        for pane in window.tabs.iter().flat_map(|t| &t.panes) {
+            if self.output_logs.contains_key(&pane.id)
+                && let Some(term) = pane.terminal()
+            {
+                term.lock().stop_log();
+            }
+        }
     }
 
     /// End every running log and wait at most [`LOG_FLUSH_WAIT`] for the writers to close
@@ -682,6 +719,135 @@ mod tests {
         assert!(text.starts_with("old 0\n"), "the history was written first");
         let ended = handle.wait(); // finish_logs already waited: the writer has reported
         assert_eq!(ended.error, None, "the writer closed the file cleanly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_a_window_flushes_its_logs() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        let dir = dir("window-close-flush");
+        let path = dir.join("out.txt");
+        let terminal = app.pane_mut(a).unwrap().1.terminal().cloned().unwrap();
+        {
+            let mut t = terminal.lock();
+            for n in 0..30 {
+                let line = format!("old {n}\r\n");
+                t.feed(line.as_bytes());
+            }
+            t.feed(b"tail");
+        }
+        choose(&mut app, wid, a, path.clone());
+        assert!(app.pane_logging(a), "the window's pane was logging");
+        // A test-held terminal stands in for a session task still holding it: only the
+        // close handling's own stop can flush the screen now; a dropped-pane stop would
+        // wait for a release this test never performs.
+        let _ = app.update(Message::WindowClosed(wid));
+        assert!(!app.windows.contains_key(&wid), "the window is gone");
+        fbterm_term::wait_all_logs(LOG_FLUSH_WAIT);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.ends_with("old 29\ntail\n"),
+            "CLOSE: the closed window left its screen unflushed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_end_does_not_remove_a_newer_log() {
+        let p = profile("a");
+        let (mut app, _, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        let newer = PathBuf::from("/tmp/newer.txt");
+        app.output_logs.insert(a, newer.clone());
+        let _ = app.update(Message::Log(LogMsg::Ended {
+            pane: a,
+            ended: Delivered::new(LogEnded {
+                path: PathBuf::from("/tmp/older.txt"),
+                error: None,
+            }),
+        }));
+        assert_eq!(
+            app.output_logs.get(&a),
+            Some(&newer),
+            "OLDEND: a running log lost its entry to an older end"
+        );
+    }
+
+    #[test]
+    fn a_pane_closed_before_choosing_starts_no_log() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        let terminal = app.pane_mut(a).unwrap().1.terminal().cloned().unwrap();
+        let dir = dir("closed-before-choosing");
+        let path = dir.join("gone.txt");
+        // The window closed while the Save dialog was open: the answer arrives with the
+        // pane already gone.
+        app.windows.remove(&wid);
+        let _ = app.update(Message::Log(LogMsg::Chosen {
+            window: wid,
+            pane: a,
+            terminal: Delivered::new(terminal),
+            path: Some(path.clone()),
+        }));
+        assert!(!path.exists(), "CHOSEN: a closed pane got a log file");
+        assert!(
+            !app.pane_logging(a),
+            "the closed pane is not recorded as logging"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pane_without_a_session_has_nothing_to_log() {
+        let p = profile("a");
+        let pane = Pane::new(p.id, "no shell", None);
+        let (mut app, wid, ids) = app_with(&p, vec![pane]);
+        let _ = app.update(Message::Shortcut(wid, Action::LogOutput));
+        let notice = app
+            .log_notice
+            .clone()
+            .expect("SESSION: the pane without a terminal got no notice");
+        assert_eq!(
+            notice.text, "This pane has nothing to log yet.",
+            "the notice says what the pane lacks"
+        );
+        assert_eq!(notice.window, wid, "the notice shows in the window");
+        assert!(
+            !app.pane_logging(ids[0]),
+            "nothing started for the terminal-less pane"
+        );
+    }
+
+    #[test]
+    fn a_stopped_log_is_removed_when_it_ends() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        let dir = dir("stopped-ends");
+        let path = dir.join("out.txt");
+        let terminal = app.pane_mut(a).unwrap().1.terminal().cloned().unwrap();
+        terminal.lock().feed(b"done\r\n");
+        choose(&mut app, wid, a, path.clone());
+        let _ = app.update(Message::Shortcut(wid, Action::LogOutput)); // the user's stop
+        fbterm_term::wait_all_logs(LOG_FLUSH_WAIT);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "done\n", "the stopped log holds what the pane held");
+        // The writer has reported; in the app its report arrives as this message (the
+        // handle's wait task maps it), carrying the same path.
+        let _ = app.update(Message::Log(LogMsg::Ended {
+            pane: a,
+            ended: Delivered::new(LogEnded {
+                path: path.clone(),
+                error: None,
+            }),
+        }));
+        assert!(
+            !app.pane_logging(a),
+            "ENDREM: the finished log stayed in output_logs"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
