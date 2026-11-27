@@ -380,11 +380,13 @@ impl LineWriter {
     }
 
     /// Cut the file at a safe point while the line being built stays open: write the empty
-    /// lines held back so none is lost at the cut, and with colors write a reset so no style
-    /// is left open there (and clear the record of the style, so whatever continues the open
-    /// line carries its colors itself, and the line's own end adds no second reset). No
-    /// newline is written for the open line, and its text so far goes out, reset if it is
-    /// styled, when the line ends. The log's backfill cuts at the seam (plan [`crate::log`]);
+    /// lines held back so none is lost at the cut, and with colors close whatever SGR the
+    /// open line brought with it IN ORDER after its text so far: the reset goes into the
+    /// line, so the next cell — plain or styled — starts from default attributes, and the
+    /// line's own end keeps this reset or rewrites it where the line truly ends (the record
+    /// of the style is cleared either way, so a styled continuation carries its colors
+    /// itself). No newline is written for the open line, and its text so far, closed, goes
+    /// out when the line ends. The log's backfill cuts at the seam (plan [`crate::log`]);
     /// the resize hook (plan Task 2) cuts the file where a resize moved the stable lines.
     pub(crate) fn seal(&mut self, out: &mut String) {
         for _ in 0..self.empty {
@@ -392,10 +394,9 @@ impl LineWriter {
         }
         self.empty = 0;
         if self.colors && self.style.is_some() {
-            out.push_str("\x1b[0m");
+            self.line.push_str("\x1b[0m");
             self.style = None;
             self.key = None;
-            self.keep_styled = false;
         }
     }
 }
@@ -675,6 +676,35 @@ mod tests {
         // Nothing but the four files: no temporary file is left behind.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A seal cut (the log's seam today, plan Task 2's resize hook mid-line) must close the
+    /// open line's colors in order: the text so far, then the reset, then the continuation,
+    /// so whatever comes next starts from default attributes.
+    #[test]
+    fn a_sealed_line_continues_from_default_attributes() {
+        // 10 columns: a red line wraps onto the next row (the reset arrives before "ab", so
+        // the continuation row is plain). Format the red row (its wrap flag leaves the line
+        // open), seal mid-line, then format the plain continuation.
+        let t = term(10, 3, b"\x1b[31m0123456789\x1b[0mab");
+        let tg = t.lock();
+        let g = normal_grid(&tg);
+        let mut lines = LineWriter::new(true);
+        let mut reader = RowReader::new();
+        let red = sgr(&reader.row(g, Line(0))[Column(0)]).unwrap_or_default();
+        assert!(!red.is_empty(), "the first row's cells carry the red style");
+        let mut out = String::new();
+        lines.row(reader.row(g, Line(0)), g.wraps(Line(0)), 10, &mut out);
+        assert!(
+            g.wraps(Line(0)),
+            "the red row wraps, so the line is open at the cut"
+        );
+        lines.seal(&mut out);
+        lines.row(reader.row(g, Line(1)), g.wraps(Line(1)), 10, &mut out);
+        lines.finish(&mut out);
+        drop(tg);
+        let want = format!("{red}0123456789\x1b[0mab\n");
+        assert_eq!(out, want, "sealed line: {out:?}");
     }
 
     #[test]

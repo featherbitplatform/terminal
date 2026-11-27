@@ -250,7 +250,15 @@ fn run_writer(
 ) {
     let mut out = BufWriter::new(file);
     let mut error: Option<String> = None;
-    backfill(&term, &mut out, colors, seam, &mut error);
+    backfill(
+        &term,
+        &mut out,
+        colors,
+        seam,
+        export::CHUNK_ROWS,
+        &mut || {},
+        &mut error,
+    );
     while error.is_none() {
         match rx.recv() {
             Ok(Batch::Text(text)) => {
@@ -277,18 +285,23 @@ fn run_writer(
     let _ = done.send(LogEnded { path, error });
 }
 
-/// Stable lines `[oldest history line, seam)` written to `out`, the terminal locked once per
-/// [`export::CHUNK_ROWS`] rows exactly like an export run, through a `LineWriter` of this
-/// thread's own: the seam is a line boundary, so the batches that follow need no state from
-/// this writer, and the thread never touches the terminal lock while a batch could arrive.
-/// A resize mid-backfill reflowed the rows, so the rest of the history gets the not-logged
-/// marker and the live rows carry on (the design accepts the lines lost around a resize);
-/// rows the history already dropped enter the marker too.
+/// Stable lines `[oldest history line, seam)` written to `out`: `chunk` rows at a time, the
+/// terminal locked and released exactly like an export run, with `between` called between
+/// chunks (with the lock released) — [`start_log`]'s writer uses [`export::CHUNK_ROWS`] and
+/// nothing between; the resize test drives tiny chunks and resizes in the hook, as `export`'s
+/// does. Formats through a `LineWriter` of this thread's own: the seam is a line boundary, so
+/// the batches that follow need no state from this writer, and the thread never touches the
+/// terminal lock while a batch could arrive. A resize mid-backfill reflowed the rows, so the
+/// rest of the history gets the not-logged marker and the live rows carry on (the design
+/// accepts the lines lost around a resize); rows the history already dropped enter the marker
+/// too.
 fn backfill(
     term: &Weak<Mutex<Terminal>>,
     out: &mut BufWriter<File>,
     colors: bool,
     seam: i64,
+    chunk: i64,
+    between: &mut dyn FnMut(),
     error: &mut Option<String>,
 ) {
     let Some(arc) = term.upgrade() else { return };
@@ -307,7 +320,7 @@ fn backfill(
     let mut skipped = 0i64;
     let mut resized = false;
     while next < seam && error.is_none() {
-        let stop = (next + export::CHUNK_ROWS).min(seam);
+        let stop = (next + chunk.max(1)).min(seam);
         let Some(arc) = term.upgrade() else { break };
         {
             let t = arc.lock();
@@ -324,6 +337,9 @@ fn backfill(
             *error = Some(e.to_string());
         }
         buf.clear();
+        if next < seam && error.is_none() {
+            between();
+        }
     }
     // End the run at a line boundary: the seam is a cut, not an end (live lines always
     // follow it), so the empty lines held back go out now and no style is left hanging open
@@ -625,6 +641,59 @@ mod tests {
         );
         let got = read(&path);
         assert_eq!(got, "a\n\n\n", "the blank seam log holds: {got}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The chunk loop's resize detection can end the backfill with a wrapped line left open.
+    /// The run is driven like `export`'s resize test (one-row chunks, the resize in the
+    /// between-chunks hook), so the cut lands mid-line deterministically: the open line's
+    /// colors must close before the not-logged marker, and nothing may leave an SGR open.
+    #[test]
+    fn the_resized_backfill_closes_the_open_line_colors() {
+        // 10 columns: a red line wraps ("ab" is its plain continuation), and the newlines
+        // scroll both rows into history: the seam sits behind them, the first chunk formats
+        // the red row and leaves the line open, and the hook then reflows the grid to 12.
+        let t = term(10, 3, 1000, b"\x1b[31m0123456789\x1b[0mab\r\n\r\n\r\n");
+        let path = tmp("resized.txt");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut out = BufWriter::new(file);
+        let weak = Arc::downgrade(&t);
+        let seam = seam_line(&t.lock());
+        assert_eq!(seam, 2, "the two history rows sit below the seam");
+        let mut error = None;
+        backfill(
+            &weak,
+            &mut out,
+            true,
+            seam,
+            1,
+            &mut || {
+                if let Some(arc) = weak.upgrade() {
+                    arc.lock().resize(crate::cold_tests::size(12, 3));
+                }
+            },
+            &mut error,
+        );
+        drop(out);
+        assert_eq!(
+            error, None,
+            "the resized backfill stopped early with: {error:?}"
+        );
+        let got = read(&path);
+        assert!(
+            got.ends_with("\x1b[0m\n[fbterm: 1 lines not logged]\n"),
+            "resized backfill file: {got:?}"
+        );
+        assert_eq!(
+            got.matches("\x1b[").count(),
+            2,
+            "resized backfill escape count: {got:?}"
+        );
         std::fs::remove_file(&path).unwrap();
     }
 
