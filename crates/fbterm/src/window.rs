@@ -1,7 +1,8 @@
 //! One window's view: tab bar, notices and the active tab's terminal.
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use fbterm_term::highlighted_terminal_view;
 use iced::advanced::layout::{self, Layout};
@@ -18,6 +19,7 @@ use crate::app::{App, Message, TabBarMsg};
 use crate::chrome::{self, Chrome};
 use crate::file_panel::FilePanelMsg;
 use crate::keys::{Action, Bindings};
+use crate::layout::PaneId;
 use crate::palette;
 use crate::shortcuts::{Mode, Shortcuts};
 use crate::tab_drag::{Axis, DragState, Strip, drag_event};
@@ -31,8 +33,8 @@ use crate::theme::{Tokens, UI_FONT};
 use crate::tooltip::{DemoTip, tip, tooltip_text};
 use crate::tunnels_panel::TunnelsMsg;
 use crate::ui::{
-    ICON_FOLDER, ICON_LEFT, ICON_PALETTE, ICON_PLUS, ICON_RIGHT, ICON_SETTINGS, ICON_TERMINAL,
-    ICON_TUNNELS, ICON_USERS, ICON_X, icon,
+    ICON_FOLDER, ICON_LEFT, ICON_LOG, ICON_PALETTE, ICON_PLUS, ICON_RIGHT, ICON_SETTINGS,
+    ICON_TERMINAL, ICON_TUNNELS, ICON_USERS, ICON_X, icon,
 };
 use crate::windows::Carry;
 
@@ -180,6 +182,7 @@ fn window_view(app: &App, id: window::Id) -> Element<'_, Message> {
         outline_to_edge: panel.is_none(),
         width: app.sizes.get(&id).map(|&(w, _)| w),
         renaming: app.renaming.as_ref().filter(|r| r.window == id),
+        logs: &app.output_logs,
         tabs_in_bar: sidebar.is_none(),
         outline_start: sidebar.unwrap_or(0.0),
         strip_offset: app.stored_offset(id),
@@ -301,6 +304,7 @@ fn window_view(app: &App, id: window::Id) -> Element<'_, Message> {
                 scale: app.physical_scale(id),
                 width,
                 tips: carry.is_none() && !modal && !app.sidebar_resizing.contains(&id),
+                logs: &app.output_logs,
                 renaming: app.renaming.as_ref().filter(|r| r.window == id),
             };
             let beside = row![
@@ -958,6 +962,9 @@ struct TabBar<'b> {
     width: Option<f32>,
     /// The rename under way in this window, if any: its tab shows the field.
     renaming: Option<&'b crate::tab_rename::Renaming>,
+    /// Panes whose output is being logged, with the file each writes (see
+    /// [`crate::output_log`]): a tab holding one carries the file icon.
+    logs: &'b HashMap<PaneId, PathBuf>,
     /// The tabs sit on the bar (tabs on top); with tabs on the left the bar holds only its
     /// buttons and paints plain.
     tabs_in_bar: bool,
@@ -2151,6 +2158,7 @@ fn tab_button<'a>(
 ) -> Element<'a, Message> {
     let window = bar.window;
     let demo_tip = index == 0 && bar.demo_tip == Some(DemoTip::Close);
+    let logging = tab.panes.iter().any(|pane| bar.logs.contains_key(&pane.id));
     let (accent, accent_style, around) = (tab.accent(), tab.accent_style(), bar.around);
     let radius = tab_radius(bar.scale);
     let idle = look(t, accent, accent_style, active, false, around);
@@ -2199,6 +2207,17 @@ fn tab_button<'a>(
     // A background pane that lost its session: a second dot, the theme's warning color.
     if tab.trouble() {
         inner = inner.push(dot(t.warning));
+    }
+    // A pane of this tab is writing its log: the file icon, its tip naming the files. Like
+    // the close button below it, it goes on a tab shrunk below the usual minimum.
+    if logging && width >= TAB_MIN_WIDTH {
+        let cell = icon(ICON_LOG, 12.0, t.text_muted);
+        inner = match crate::output_log::tab_log_lines(&tab.panes, bar.logs) {
+            Some(lines) if bar.carry.is_none() && !bar.modal => {
+                inner.push(tip(t, cell, lines, false))
+            }
+            _ => inner.push(cell),
+        };
     }
     let inner = inner.push(container(label).width(Length::Fill).clip(true));
     // A tab shrunk below the usual minimum (a bar too narrow for the chevrons) has no room for
@@ -2754,6 +2773,7 @@ mod tests {
             let size = Size::new(width.unwrap_or(SIZE.width), SIZE.height);
             let bindings = Bindings::defaults(cfg!(target_os = "macos"));
             let t = crate::theme::graphite_tokens();
+            let logs = Default::default();
             let bar = TabBar {
                 window: window::Id::unique(),
                 bar_bg: t.surface,
@@ -2782,6 +2802,7 @@ mod tests {
                 outline_to_edge: false,
                 width,
                 renaming: None,
+                logs: &logs,
                 tabs_in_bar: true,
                 outline_start: 0.0,
                 strip_offset,

@@ -202,6 +202,12 @@ pub(crate) enum Message {
     },
     /// Debug aid: the rename field on the first window's active tab, with this text.
     DebugRename(String),
+    /// Debug aid: start logging the first window's active tab's focused pane to this file;
+    /// `left` is how many more times it may wait for a pane that is up.
+    DebugLog {
+        path: PathBuf,
+        left: u8,
+    },
     Editor(EditorMsg),
     Settings(SettingsMsg),
     /// The Color schemes tab.
@@ -502,6 +508,9 @@ pub struct App {
     pub(crate) log_dialogs: HashSet<PaneId>,
     /// The last logging outcome, shown in the window it ran in until dismissed.
     pub(crate) log_notice: Option<crate::export::ExportNotice>,
+    /// `FBTERM_DEMO_LOG` (debug aid): the demo log has not reached its pane yet, so a
+    /// screenshot waits (see [`App::first_window_ready`] and `vault.demo_pending`).
+    pub(crate) demo_log_pending: bool,
     /// A newer release found by the update check (cleared when `check_updates` goes off).
     pub(crate) update_available: Option<crate::update::Available>,
     /// The last theme catalog loaded in this run (kept in memory only, never on disk).
@@ -865,6 +874,7 @@ impl App {
             output_logs: HashMap::new(),
             log_dialogs: HashSet::new(),
             log_notice: None,
+            demo_log_pending: false,
             ui_scale: debug_env("FBTERM_SCALE")
                 .and_then(|v| v.to_string_lossy().parse::<f32>().ok())
                 .filter(|s| s.is_finite() && (0.25..=4.0).contains(s))
@@ -922,6 +932,7 @@ impl App {
         task = task.chain(app.open_debug_prompt());
         task = task.chain(app.open_debug_find());
         task = task.chain(app.open_debug_rename());
+        task = task.chain(app.open_debug_log());
         task = task.chain(app.open_debug_files());
         let demo_vault = app.open_debug_vault();
         (app, Task::batch([demo_vault, task]))
@@ -1130,6 +1141,10 @@ impl App {
         }
         // `FBTERM_DEMO_RENAME`: the field opens after about a second.
         if debug_env("FBTERM_DEMO_RENAME").is_some() && self.renaming.is_none() {
+            return false;
+        }
+        // `FBTERM_DEMO_LOG`: the log icon shows once the aid has found its pane.
+        if self.demo_log_pending {
             return false;
         }
         self.windows
@@ -1487,6 +1502,7 @@ impl App {
             }
             Message::DebugFind { all, query } => self.debug_find(all, query),
             Message::DebugRename(text) => self.debug_rename(text),
+            Message::DebugLog { path, left } => self.debug_log(path, left),
             Message::Editor(msg) => self.editor_msg(msg),
             Message::Export(msg) => self.export_msg(msg),
             Message::Log(msg) => {

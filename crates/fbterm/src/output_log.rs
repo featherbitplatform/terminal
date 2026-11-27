@@ -5,6 +5,7 @@
 //! and reports what the writer says. Nothing a program prints starts, stops or redirects a
 //! log: only the user's action, tab menu, Settings scrollback change or quit does.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use iced::{Alignment, Color, Element, Length, Padding, Task, window};
 use crate::app::{App, Delivered, Message};
 use crate::export::{ExportNotice, NoticeKind};
 use crate::layout::PaneId;
+use crate::tabs::Pane;
 use crate::theme::{Tokens, UI_FONT};
 use crate::ui::{ICON_X, icon};
 
@@ -81,15 +83,37 @@ fn notice(window: window::Id, kind: NoticeKind, text: String) -> ExportNotice {
     }
 }
 
+/// The file's own name, as a tip or notice calls it; a path with no file name (a root, a
+/// trailing `..`) is named by its whole display.
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into(),
+    )
+}
+
+/// The tab icon's tooltip: one line per pane of that tab that is logging, in the tab's own
+/// pane order (`logs` maps every logging pane to its file). `None` when the tab logs none.
+pub(crate) fn tab_log_lines(panes: &[Pane], logs: &HashMap<PaneId, PathBuf>) -> Option<String> {
+    if logs.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = panes
+        .iter()
+        .filter_map(|pane| {
+            logs.get(&pane.id)
+                .map(|path| format!("Logging to {}", file_name(path)))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// The notice text for a start that failed: [`LogError`]'s own words, except for the file
 /// that could not be opened: that one has to name the file the dialog chose.
 fn start_text(path: &Path, e: &LogError) -> String {
     match e {
         LogError::Io(err) => {
-            let name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().into(),
-            );
+            let name = file_name(path);
             format!("Could not start logging {name}: {err}")
         }
         other => other.to_string(),
@@ -114,19 +138,19 @@ fn start_fallback(e: String) -> Result<LogHandle, String> {
 impl App {
     /// Whether `pane` is logging right now: the source for menus, the tab icon and the
     /// palette row, and the state [`Self::toggle_log`] flips.
-    #[allow(dead_code, reason = "menus and the tab icon take it in the next task")]
     pub(crate) fn pane_logging(&self, pane: PaneId) -> bool {
         self.output_logs.contains_key(&pane)
     }
 
-    /// Turn `pane`'s output log on or off (`None`: the focused pane of `wid`'s active tab).
-    /// Logging: end it (the writer flushes the screen rows down to the cursor, closes the
-    /// file, and its [`LogMsg::Ended`] removes the pane). Not logging: ask for a file, then
-    /// start on the writer thread [`start_log`] sets up. A pane with no terminal (a page
-    /// tab's, a never-connected one) is told there is nothing to log; so is every start
-    /// while the scrollback setting is 0, which [`start_log`] itself refuses. What a
-    /// program prints can never reach this: only the action, the tab menu, the palette row
-    /// and (through quit) the app itself do. While a pane's dialog is open another press
+    /// Turn `pane`'s output log on or off (`None`: the focused pane of `wid`'s active tab;
+    /// a given pane is looked up among the window's tabs, so a background tab's menu can
+    /// reach its own tab). Logging: end it (the writer flushes the screen rows down to the
+    /// cursor, closes the file, and its [`LogMsg::Ended`] removes the pane). Not logging: ask
+    /// for a file, then start on the writer thread [`start_log`] sets up. A pane with no
+    /// terminal (a page tab's, a never-connected one) is told there is nothing to log; so is
+    /// every start while the scrollback setting is 0, which [`start_log`] itself refuses.
+    /// What a program prints can never reach this: only the action, the tab menu, the palette
+    /// row and (through quit) the app itself do. While a pane's dialog is open another press
     /// does nothing for it, so one pane never queues two files.
     pub(crate) fn toggle_log(
         &mut self,
@@ -136,7 +160,14 @@ impl App {
         let Some(wid) = wid else {
             return Task::none();
         };
-        let Some(tab) = self.windows.get(&wid).and_then(|w| w.active_tab()) else {
+        // A named pane lives on whichever tab holds it (the tab menu names a pane of its
+        // own tab, which may be a background one); no pane means the active tab's focused.
+        let Some(tab) = self.windows.get(&wid).and_then(|w| {
+            pane.map_or_else(
+                || w.active_tab(),
+                |pane| w.tabs.iter().find(|t| t.panes.iter().any(|p| p.id == pane)),
+            )
+        }) else {
             return Task::none();
         };
         let pane = pane.unwrap_or(tab.focused);
@@ -323,9 +354,9 @@ impl App {
             return;
         };
         for pane in window.tabs.iter().flat_map(|t| &t.panes) {
-            if self.output_logs.contains_key(&pane.id)
-                && let Some(term) = pane.terminal()
-            {
+            // A start whose `Started` is still on its way is installed on the terminal but
+            // not yet in `output_logs`; stopping a pane that does not log costs nothing.
+            if let Some(term) = pane.terminal() {
                 term.lock().stop_log();
             }
         }
@@ -532,6 +563,32 @@ mod tests {
             "stop alone keeps the entry; Ended removes it"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One Save dialog at a time per pane: while a pane's dialog is open another press
+    /// answers nothing for it, so the pane never queues two files.
+    #[test]
+    fn a_second_toggle_while_the_dialog_is_open_does_nothing() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        // The first press hands over the dialog task; in a test that dialog stays open,
+        // which is the state the guard lives for.
+        let opened = app.toggle_log(Some(wid), Some(a));
+        assert!(
+            opened.units() > 0,
+            "DIALOG: the first press opened no dialog"
+        );
+        let again = app.toggle_log(Some(wid), Some(a));
+        assert_eq!(
+            again.units(),
+            0,
+            "GUARD: a press while the dialog ran did work"
+        );
+        assert!(
+            app.log_dialogs.contains(&a),
+            "the pane still holds its one dialog"
+        );
     }
 
     #[test]
@@ -751,6 +808,41 @@ mod tests {
             text.ends_with("old 29\ntail\n"),
             "CLOSE: the closed window left its screen unflushed"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stop on window close may not ask whether the app already recorded the log: a
+    /// start whose `Started` is still on its way is installed on the terminal but unknown
+    /// here, and only the close handling's stop can flush the screen before the window's
+    /// panes are dropped.
+    #[test]
+    fn closing_a_window_stops_a_log_not_yet_reported() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
+        let a = ids[0];
+        let dir = dir("window-stop-unreported");
+        let path = dir.join("out.txt");
+        let terminal = app.pane_mut(a).unwrap().1.terminal().cloned().unwrap();
+        {
+            let mut t = terminal.lock();
+            for n in 0..30 {
+                let line = format!("old {n}\r\n");
+                t.feed(line.as_bytes());
+            }
+            t.feed(b"tail");
+        }
+        // The log is installed on the terminal; its `Started` message has not come back, so
+        // the app does not know this pane logs.
+        let handle = fbterm_term::start_log(&terminal, &path, ExportFormat::Plain).unwrap();
+        assert!(!app.pane_logging(a), "the app does not know of this log");
+        let _ = app.update(Message::WindowClosed(wid));
+        fbterm_term::wait_all_logs(LOG_FLUSH_WAIT);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.ends_with("old 29\ntail\n"),
+            "WINDOWSTOP: the closed window left the log it had not reported unflushed"
+        );
+        drop(handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

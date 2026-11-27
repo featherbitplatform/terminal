@@ -1,6 +1,7 @@
 //! The right-click menu on a tab (bar or sidebar): `Rename tab` for a terminal tab,
-//! `Copy password` for a password SSH profile's tab, and `Close tab`. Only the user's own
-//! right-click opens it.
+//! `Copy password` for a password SSH profile's tab, the log item for a terminal tab
+//! (`Log output to file…`, or `Stop logging output` while its focused pane logs), and
+//! `Close tab`. Only the user's own right-click opens it.
 
 use std::time::Duration;
 
@@ -171,13 +172,14 @@ impl App {
     }
 
     /// A right-click on the tab at `index` of window `wid`: its menu at `at`, with
-    /// `Copy password` when the tab's focused pane is a password SSH profile's. Not while
-    /// something covers the window (see [`App::menu_covered`]). The tab is not selected.
+    /// `Copy password` when the tab's focused pane is a password SSH profile's and the log
+    /// item for a terminal tab (the stop while that pane logs). Not while something covers
+    /// the window (see [`App::menu_covered`]). The tab is not selected.
     ///
     /// An item shows its chord only when the key would do the same to this tab, so only on
-    /// the active tab (the chords act on it): the copy chord copies the same password, and
-    /// the close chord closes the tab only when the tab has one pane (with more it closes
-    /// the focused pane).
+    /// the active tab (the chords act on it): the copy chord copies the same password, the
+    /// log chord toggles the same focused pane, and the close chord closes the tab only
+    /// when the tab has one pane (with more it closes the focused pane).
     pub(crate) fn open_tab_menu(
         &mut self,
         wid: window::Id,
@@ -191,9 +193,24 @@ impl App {
             return Task::none();
         };
         let revive = self.revive_kind(tab);
-        let (tab, panes, rename) = (tab.id, tab.panes.len(), tab.page.is_none());
+        let (tab, panes, rename, focused) = (
+            tab.id,
+            tab.panes.len(),
+            tab.page.is_none(),
+            tab.focused_pane().id,
+        );
         let active = self.windows[&wid].active == index;
         let password = self.tab_password_profile(wid, tab).is_some();
+        // The item a terminal tab's menu carries for logging: the stop while its focused
+        // pane already logs. A page tab has nothing to log, so it gets none.
+        let log = rename.then(|| self.pane_logging(focused));
+        let log_item = log.map(|logging| {
+            if logging {
+                MenuItem::StopLog
+            } else {
+                MenuItem::LogOutput
+            }
+        });
         let mut chords = Vec::new();
         if active {
             let shown = [
@@ -202,16 +219,17 @@ impl App {
                 (MenuItem::CloseTab, Action::CloseTab, panes == 1),
             ];
             // The `Reconnect` key brings back every dropped pane of the active tab, as the
-            // item does.
+            // item does; the log key toggles the focused pane's log, as its item does.
             let revive_chord = revive.map(|r| (MenuItem::revive(r), Action::Reconnect, true));
-            for (item, action, same) in shown.into_iter().chain(revive_chord) {
+            let log_chord = log_item.map(|item| (item, Action::LogOutput, true));
+            for (item, action, same) in shown.into_iter().chain(revive_chord).chain(log_chord) {
                 if let Some(label) = self.bindings.label(action).filter(|_| same) {
                     chords.push((item, label));
                 }
             }
         }
         self.context_menu = Some(ContextMenu::for_tab(
-            wid, tab, at, revive, rename, password, chords,
+            wid, tab, at, revive, rename, password, log, chords,
         ));
         Task::none()
     }
@@ -245,14 +263,17 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use fbterm_config::{AuthMethod, Profile, ProfileId, ProfileKind, SecretStorage, SshProfile};
     use fbterm_secrets::{MemoryStore, SecretBackend, SecretKind, SecretStore};
+    use fbterm_term::{ExportFormat, Terminal};
     use iced::{Point, window};
+    use parking_lot::Mutex;
 
     use super::{TabMenuMsg, clear_now, should_clear};
-    use crate::app::{App, Message, TabBarMsg};
+    use crate::app::{App, DEFAULT_GRID, Message, TabBarMsg};
     use crate::context_menu::{MenuItem, MenuMsg};
     use crate::keys::Action;
     use crate::layout::Side;
@@ -313,6 +334,7 @@ mod tests {
             vec![
                 (MenuItem::RenameTab, true),
                 (MenuItem::CopyPassword, true),
+                (MenuItem::LogOutput, true),
                 (MenuItem::CloseTab, true)
             ]
         );
@@ -325,7 +347,11 @@ mod tests {
         let _ = app.open_tab_menu(wid, 1, at);
         assert_eq!(
             app.context_menu.clone().unwrap().items,
-            vec![(MenuItem::RenameTab, true), (MenuItem::CloseTab, true)]
+            vec![
+                (MenuItem::RenameTab, true),
+                (MenuItem::LogOutput, true),
+                (MenuItem::CloseTab, true)
+            ]
         );
         // The Settings page tab: never renamed.
         let _ = app.open_tab_menu(wid, 2, at);
@@ -347,6 +373,114 @@ mod tests {
         tab.layout.split(a, Side::Right, b);
         tab.panes.push(second);
         tab
+    }
+
+    /// The menu of a terminal tab always carries the log item, named for what pressing it
+    /// does now; a page tab has no pane to log, so it carries none.
+    #[test]
+    fn the_tab_menu_offers_logging_for_terminal_tabs_only() {
+        let (ssh, local) = (ssh_password_profile("prod"), profile("sh"));
+        let (mut app, wid) = app_with_tabs(&[ssh.clone(), local.clone()], &[ssh, local]);
+        app.windows
+            .get_mut(&wid)
+            .unwrap()
+            .push(Tab::page(Page::Settings));
+        app.windows.get_mut(&wid).unwrap().active = 0;
+        let at = Point::new(40.0, 10.0);
+        let _ = app.open_tab_menu(wid, 0, at);
+        assert_eq!(
+            app.context_menu.clone().unwrap().items,
+            vec![
+                (MenuItem::RenameTab, true),
+                (MenuItem::CopyPassword, true),
+                (MenuItem::LogOutput, true),
+                (MenuItem::CloseTab, true)
+            ],
+            "the password tab's menu"
+        );
+        let _ = app.open_tab_menu(wid, 1, at);
+        assert_eq!(
+            app.context_menu.clone().unwrap().items,
+            vec![
+                (MenuItem::RenameTab, true),
+                (MenuItem::LogOutput, true),
+                (MenuItem::CloseTab, true)
+            ],
+            "the local tab's menu"
+        );
+        let _ = app.open_tab_menu(wid, 2, at);
+        let items = app.context_menu.clone().unwrap().items;
+        assert_eq!(
+            MenuItem::LogOutput.title(),
+            "Log output to file\u{2026}",
+            "the item names what pressing it does"
+        );
+        assert_eq!(
+            items,
+            vec![(MenuItem::CloseTab, true)],
+            "PAGETAB: a page tab was offered a log item"
+        );
+    }
+
+    /// While the tab's focused pane logs, its menu's log item is the stop for it.
+    #[test]
+    fn the_tab_menu_offers_stop_while_the_focused_pane_logs() {
+        let (a, b) = (profile("a"), profile("b"));
+        let (mut app, wid) = app_with_tabs(&[a.clone(), b.clone()], &[a, b]);
+        let pane = app.windows[&wid].tabs[0].panes[0].id;
+        app.output_logs.insert(pane, PathBuf::from("/tmp/out.txt"));
+        let _ = app.open_tab_menu(wid, 0, Point::ORIGIN);
+        let m = app.context_menu.clone().unwrap();
+        assert_eq!(
+            m.items,
+            vec![
+                (MenuItem::RenameTab, true),
+                (MenuItem::StopLog, true),
+                (MenuItem::CloseTab, true)
+            ],
+            "STOP: the menu of a logging tab did not offer the stop"
+        );
+        assert_eq!(
+            MenuItem::StopLog.title(),
+            crate::output_log::STOP_LABEL,
+            "the stop says what it stops"
+        );
+    }
+
+    /// The menu acts on the tab it was opened on, even in the background: choosing the stop
+    /// ends that tab's focused pane's log, not the active tab's.
+    #[test]
+    fn the_menu_on_a_background_tab_stops_that_tabs_log() {
+        let (a, b) = (profile("a"), profile("b"));
+        let (mut app, wid) = app_with_tabs(&[a.clone(), b.clone()], &[a, b]);
+        let pane = app.windows[&wid].tabs[0].panes[0].id;
+        // Its pane is logging: a placeholder terminal stands in for the session's, and the
+        // app's record says the same.
+        let terminal: Arc<Mutex<Terminal>> = Arc::new(Mutex::new(Terminal::new(DEFAULT_GRID, 100)));
+        app.pane_mut(pane).unwrap().1.placeholder = Some(terminal.clone());
+        let dir = std::env::temp_dir().join(format!("fbterm-tabmenu-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bg.txt");
+        let handle = fbterm_term::start_log(&terminal, &path, ExportFormat::Plain).unwrap();
+        app.output_logs.insert(pane, path.clone());
+        // The menu opens on tab 0 while tab 1 is the active one.
+        app.windows.get_mut(&wid).unwrap().active = 1;
+        let _ = app.open_tab_menu(wid, 0, Point::ORIGIN);
+        let m = app.context_menu.clone().unwrap();
+        assert!(
+            m.items.iter().any(|(item, _)| *item == MenuItem::StopLog),
+            "the background tab's menu offers the stop"
+        );
+        let _ = app.update(Message::ContextMenu(
+            wid,
+            MenuMsg::Choose(MenuItem::StopLog),
+        ));
+        assert!(
+            terminal.lock().log_path().is_none(),
+            "BGLOG: the menu left the background tab logging"
+        );
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -422,7 +556,11 @@ mod tests {
         let _ = app.open_tab_menu(wid, 0, Point::ORIGIN);
         assert_eq!(
             app.context_menu.clone().unwrap().items,
-            vec![(MenuItem::RenameTab, true), (MenuItem::CloseTab, true)]
+            vec![
+                (MenuItem::RenameTab, true),
+                (MenuItem::LogOutput, true),
+                (MenuItem::CloseTab, true)
+            ]
         );
     }
 

@@ -39,6 +39,10 @@ pub(crate) enum MenuItem {
     RenameTab,
     /// The tab menu: the saved password of the tab's password SSH profile to the clipboard.
     CopyPassword,
+    /// The tab menu: write the tab's focused pane's output to a file.
+    LogOutput,
+    /// The tab menu: end that log, shown instead of `LogOutput` while the pane is logging.
+    StopLog,
     /// The tab menu: what the tab's close button does.
     CloseTab,
     /// The tab menu: dial the tab's dropped SSH panes again (and restart any exited local
@@ -57,12 +61,14 @@ impl MenuItem {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             MenuItem::Copy => "Copy",
             MenuItem::Paste => "Paste",
             MenuItem::RenameTab => "Rename tab",
             MenuItem::CopyPassword => "Copy password",
+            MenuItem::LogOutput => "Log output to file\u{2026}",
+            MenuItem::StopLog => crate::output_log::STOP_LABEL,
             MenuItem::CloseTab => "Close tab",
             MenuItem::Reconnect => Revive::Reconnect.title(),
             MenuItem::Restart => Revive::Restart.title(),
@@ -121,8 +127,11 @@ impl ContextMenu {
 
     /// The tab menu for `tab`: `Reconnect` or `Restart` when a pane's session ended
     /// (`revive`), `Rename tab` for a terminal tab (`rename`), `Copy password` when the tab
-    /// is a password SSH profile's (`password`), then `Close tab`; `chords` are shown beside
-    /// those items (see [`App::open_tab_menu`] for which ones).
+    /// is a password SSH profile's (`password`), the log item when it has a pane that could
+    /// log (`log`: the stop when the focused one is logging; `None` for a page tab), then
+    /// `Close tab`; `chords` are shown beside those items (see [`App::open_tab_menu`] for
+    /// which ones).
+    #[allow(clippy::too_many_arguments)] // everything the opener worked out about the tab
     pub fn for_tab(
         window: window::Id,
         tab: TabId,
@@ -130,6 +139,7 @@ impl ContextMenu {
         revive: Option<Revive>,
         rename: bool,
         password: bool,
+        log: Option<bool>,
         chords: Vec<(MenuItem, String)>,
     ) -> Self {
         let mut items = Vec::new();
@@ -141,6 +151,16 @@ impl ContextMenu {
         }
         if password {
             items.push((MenuItem::CopyPassword, true));
+        }
+        if let Some(log) = log {
+            items.push((
+                if log {
+                    MenuItem::StopLog
+                } else {
+                    MenuItem::LogOutput
+                },
+                true,
+            ));
         }
         items.push((MenuItem::CloseTab, true));
         let mut menu = Self::build(window, MenuTarget::Tab(tab), at, items);
@@ -353,6 +373,19 @@ impl App {
                 }
             }
             (MenuItem::CopyPassword, MenuTarget::Tab(tab)) => self.copy_password(wid, tab),
+            (MenuItem::LogOutput | MenuItem::StopLog, MenuTarget::Tab(tab)) => {
+                // The menu acts on its own tab, which may be a background one: the item
+                // toggles that tab's focused pane.
+                let Some(pane) = self
+                    .windows
+                    .get(&wid)
+                    .and_then(|w| w.tabs.iter().find(|t| t.id == tab))
+                    .map(|t| t.focused_pane().id)
+                else {
+                    return Task::none();
+                };
+                self.toggle_log(Some(wid), Some(pane))
+            }
             (MenuItem::RenameTab, MenuTarget::Tab(tab)) => self.start_rename(wid, tab),
             (MenuItem::Reconnect | MenuItem::Restart, MenuTarget::Tab(tab)) => {
                 self.revive_tab(wid, tab)
@@ -692,13 +725,13 @@ mod tests {
     fn a_tab_menu_shows_only_the_chords_it_was_given() {
         let (w, tab) = (window::Id::unique(), TabId::next());
         let chords = vec![(MenuItem::CloseTab, "\u{2318}W".to_string())];
-        let m = ContextMenu::for_tab(w, tab, Point::ORIGIN, None, false, true, chords);
+        let m = ContextMenu::for_tab(w, tab, Point::ORIGIN, None, false, true, None, chords);
         assert_eq!(
             m.chord_label(MenuItem::CloseTab).as_deref(),
             Some("\u{2318}W")
         );
         assert!(m.chord_label(MenuItem::CopyPassword).is_none());
-        let m = ContextMenu::for_tab(w, tab, Point::ORIGIN, None, false, false, vec![]);
+        let m = ContextMenu::for_tab(w, tab, Point::ORIGIN, None, false, false, None, vec![]);
         assert!(m.chord_label(MenuItem::CloseTab).is_none());
         assert_eq!(m.items, vec![(MenuItem::CloseTab, true)]);
     }
@@ -1003,6 +1036,7 @@ mod tests {
             None,
             false,
             true,
+            None,
             vec![],
         );
         let mut element = view(t, wid, &menu, Some(size));
