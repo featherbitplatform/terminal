@@ -309,7 +309,28 @@ impl Terminal {
             }
             return;
         }
-        self.parser.advance(&mut self.term, bytes);
+        self.advance_and_log(bytes);
+    }
+
+    /// Advance the parser over `bytes`, logging the rows each slice moves into history.
+    ///
+    /// With a log installed the bytes are parsed in slices a screen of scrollback wide, running
+    /// the log hook after every slice: one `advance` over a burst bigger than the scrollback
+    /// would evict the oldest rows while they were still unseen by the hook, and a live log may
+    /// not lose them. A slice is at most one scrollback-worth of new rows, so the newest
+    /// `scrollback_lines` rows are always in history when the hook runs and none enters
+    /// history unseen. Without a log the single-advance fast path stays, and either way one
+    /// feed is exactly one generation bump.
+    fn advance_and_log(&mut self, bytes: &[u8]) {
+        if self.log.is_none() {
+            self.parser.advance(&mut self.term, bytes);
+        } else {
+            let slice_len = (self.scrollback_limit() / self.term.grid().screen_lines()).max(1);
+            for chunk in bytes.chunks(slice_len) {
+                self.parser.advance(&mut self.term, chunk);
+                crate::log::log_new_rows(self);
+            }
+        }
         self.generation += 1;
     }
 
@@ -360,10 +381,10 @@ impl Terminal {
         if bytes.is_empty() {
             return false;
         }
-        // One slice, in the order it arrived: the parser is a byte-stream state machine, so this
-        // parses exactly as the individual feeds would have.
-        self.parser.advance(&mut self.term, &bytes);
-        self.generation += 1;
+        // One call, in the order it arrived: the parser is a byte-stream state machine, so this
+        // parses exactly as the individual feeds would have — and logging, if any, slices it
+        // the same way the live feeds would have.
+        self.advance_and_log(&bytes);
         true
     }
 
@@ -427,6 +448,11 @@ impl Terminal {
     /// dropped. Like [`Terminal::set_kitty_keyboard`], the title the emulator re-announces is
     /// discarded.
     pub fn set_scrollback(&mut self, lines: usize) -> usize {
+        // With no scrollback the normal screen keeps nothing a log could catch, so the log ends
+        // here (flushing the screen) rather than watching rows vanish unlogged.
+        if lines == 0 {
+            crate::log::stop(self);
+        }
         let before = self.history_len();
         self.config.scrolling_history = lines;
         let seen = self.shared.lock().events.len();
@@ -447,15 +473,13 @@ impl Terminal {
         self.log.as_ref().map(|sink| sink.path.as_path())
     }
 
-    /// End this pane's output log: write the rows that newly entered history, tell the writer
-    /// to close the file, and drop the sink. Plan Task 2's `stop_log` (which also flushes the
-    /// screen rows down to the cursor) replaces this helper.
-    #[cfg(test)]
-    pub(crate) fn finish_log_for_test(&mut self) {
-        crate::log::log_new_rows(self);
-        if let Some(sink) = self.log.take() {
-            let _ = sink.tx.send(crate::log::Batch::Finish);
-        }
+    /// End this pane's output log: write the rows that newly entered history and the screen
+    /// rows down to the cursor, tell the writer to close the file, and drop the sink (see
+    /// [`crate::log::stop`]). Returns whether this pane was logging when the call arrived;
+    /// [`Terminal::drop`] calls the same path, so a pane closed while logging still leaves a
+    /// complete file.
+    pub fn stop_log(&mut self) -> bool {
+        crate::log::stop(self)
     }
 
     /// Compress history lines older than the `keep` newest (`None`: compress nothing, and
@@ -645,8 +669,21 @@ impl Terminal {
     pub fn resize(&mut self, size: GridSize) {
         self.shared.lock().size = size;
         let (cell_w, cell_h) = size.physical_cell();
+        let cols_before = self.term.grid().columns();
         self.term.resize(dims(size));
         self.term.set_cell_pixel_size(cell_w, cell_h);
+        // A width change reflows the grid, and with it the stable lines the log tracks: cut the
+        // live batch at the seam so the reflowed rows are never double-counted (see
+        // [`crate::log::resize_cut`]). A height change scrolls rows out of the viewport into
+        // history (or back out of it) with no bytes to trigger the hook, so log those arrivals
+        // too; only a size that changes nothing leaves the log untouched.
+        if self.log.is_some() {
+            if self.term.grid().columns() != cols_before {
+                crate::log::resize_cut(self);
+            } else {
+                crate::log::log_new_rows(self);
+            }
+        }
         self.generation += 1;
         self.sized();
     }
@@ -699,6 +736,11 @@ impl Drop for Terminal {
     /// tab dropping is what ends the terminal → hooks → store chain).
     fn drop(&mut self) {
         crate::images::store().drop_owner(self.image_owner);
+        // A pane closed while logging must not leave a half-written file: stopping here flushes
+        // the screen and seals the last batch (see [`crate::log::stop`]). Sends never block, so
+        // this is safe even when the terminal's last reference drops on the log writer thread
+        // itself, mid-backfill.
+        self.stop_log();
     }
 }
 

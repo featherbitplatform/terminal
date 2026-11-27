@@ -111,7 +111,6 @@ pub fn wait_all_logs(timeout: Duration) -> bool {
 }
 
 /// What a pane hands its writer thread: formatted text, and the word to close the file.
-#[allow(dead_code)] // plan Task 2's live hook and stop path start building both batch kinds
 pub(crate) enum Batch {
     Text(String),
     Finish,
@@ -119,7 +118,6 @@ pub(crate) enum Batch {
 
 /// The running log's home on the terminal: what the live hook reaches under the terminal lock
 /// and the channel to the writer thread.
-#[allow(dead_code)] // plan Task 2's live hook formats through these fields
 pub(crate) struct Sink {
     pub(crate) path: PathBuf,
     pub(crate) tx: Sender<Batch>,
@@ -128,7 +126,6 @@ pub(crate) struct Sink {
     /// The row formatter shared by every batch after the seam, so a wrapped line continues and
     /// (with colors) the SGR style continues across batches.
     pub(crate) lines: export::LineWriter,
-    pub(crate) colors: bool,
 }
 
 /// Start writing `terminal`'s output to `path`: the file is created or truncated (the save
@@ -188,7 +185,6 @@ pub fn start_log(
             tx,
             watermark: seam,
             lines: export::LineWriter::new(format.colors()),
-            colors: format.colors(),
         });
         seam
     };
@@ -293,8 +289,8 @@ fn run_writer(
 /// the batches that follow need no state from this writer, and the thread never touches the
 /// terminal lock while a batch could arrive. A resize mid-backfill reflowed the rows, so the
 /// rest of the history gets the not-logged marker and the live rows carry on (the design
-/// accepts the lines lost around a resize); rows the history already dropped enter the marker
-/// too.
+/// accepts the lines lost around a resize); rows the history already dropped, and rows a pane
+/// that closed mid-run never let the run reach, enter the marker too.
 fn backfill(
     term: &Weak<Mutex<Terminal>>,
     out: &mut BufWriter<File>,
@@ -319,9 +315,16 @@ fn backfill(
     let mut buf = String::new();
     let mut skipped = 0i64;
     let mut resized = false;
+    let mut pane_gone = false;
     while next < seam && error.is_none() {
         let stop = (next + chunk.max(1)).min(seam);
-        let Some(arc) = term.upgrade() else { break };
+        // The pane closed between chunks: the terminal, and with it these history rows, is
+        // gone for good. The stop already queued its batches; this run ends and names the
+        // rows it never reached.
+        let Some(arc) = term.upgrade() else {
+            pane_gone = true;
+            break;
+        };
         {
             let t = arc.lock();
             let g = export::normal_grid(&t);
@@ -346,7 +349,7 @@ fn backfill(
     // across the cut; finish then closes a wrapped row, if a resize stopped the run mid-line.
     lines.seal(&mut buf);
     lines.finish(&mut buf);
-    let missing = skipped + if resized { seam - next } else { 0 };
+    let missing = skipped + if resized || pane_gone { seam - next } else { 0 };
     if missing > 0 {
         buf.push_str(&not_logged(missing));
     }
@@ -384,9 +387,9 @@ fn write_flush(out: &mut BufWriter<File>, text: &str) -> io::Result<()> {
 /// grid's history does not move, so there is nothing to send. A failed send (the writer is
 /// gone) drops the sink, so nothing more is queued.
 ///
-/// Plan Task 2 calls this from `feed` after every parse slice; for now only the test-only stop
-/// helper on `Terminal` ends a log with it.
-#[allow(dead_code)]
+/// The parse path (see [`Terminal::feed`] and [`Terminal::sized`]) calls this after every
+/// slice, so a burst larger than the scrollback is logged whole; [`stop`] and
+/// [`resize_cut`] call it on their way out.
 pub(crate) fn log_new_rows(t: &mut Terminal) {
     let alt = t.mode().contains(TermMode::ALT_SCREEN);
     let Some(sink) = t.log.as_mut() else { return };
@@ -421,10 +424,69 @@ pub(crate) fn log_new_rows(t: &mut Terminal) {
     }
 }
 
+/// End this pane's log: write the rows that newly entered history, then the normal screen's
+/// rows down to and including the cursor's row — rows above it are history the hook already
+/// wrote (or that the backfill wrote), and rows below it hold nothing yet. The cursor row's
+/// own blank, and the blank lines held back waiting for content, stay out: a file ending in
+/// them would claim the screen held blank rows it does not show as content. A wrapped row cut
+/// mid-line simply ends the file where it ends; the reset a styled open line owed it was
+/// already written into the line by every earlier seal of the batch. On the alternate screen
+/// there is no screen flush: the cursor points into the alternate grid, and every normal-screen
+/// row above it has already been sent. Tell the writer to flush and close, drop the sink, and
+/// report whether this pane was logging at all.
+pub(crate) fn stop(t: &mut Terminal) -> bool {
+    log_new_rows(t);
+    let Some(mut sink) = t.log.take() else {
+        return false;
+    };
+    let mut buf = String::new();
+    if !t.mode().contains(TermMode::ALT_SCREEN) {
+        let g = t.term.grid();
+        let end = g.scrolled_lines() + i64::from(g.cursor.point.line.0) + 1;
+        if end > sink.watermark {
+            let mut reader = RowReader::new();
+            let skipped = export::write_stable_rows(
+                g,
+                &mut sink.lines,
+                &mut reader,
+                g.columns(),
+                sink.watermark,
+                end,
+                &mut buf,
+            );
+            if skipped > 0 {
+                buf.insert_str(0, &not_logged(skipped));
+            }
+        }
+    }
+    let _ = sink.tx.send(Batch::Text(buf));
+    let _ = sink.tx.send(Batch::Finish);
+    true
+}
+
+/// A resize reflowed the grid, and the live batch was mid-line at the reflow: the line it was
+/// building will not continue as it started. Seal it as the file's end at the old width (the
+/// colors close in order, and the held-back blanks go out so none is lost at the cut), end a
+/// wrapped row it left open, send the batch, and move the watermark to the new seam — every
+/// reflowed row at or above the cursor was written once and will be written whole again from
+/// the new width, as the file's two halves meet at the seam exactly once.
+pub(crate) fn resize_cut(t: &mut Terminal) {
+    let seam = seam_line(t);
+    let Some(sink) = t.log.as_mut() else { return };
+    let mut buf = String::new();
+    sink.lines.seal(&mut buf);
+    sink.lines.finish(&mut buf);
+    sink.watermark = seam;
+    if !buf.is_empty() && sink.tx.send(Batch::Text(buf)).is_err() {
+        t.log = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::GridSize;
+    use crate::cold_tests;
 
     /// A shared terminal fed `bytes` at `cols` by `rows` with `scrollback` lines of scrollback
     /// (like `export`'s helper; the scrollback is a choice here because a log cares about it).
@@ -459,11 +521,11 @@ mod tests {
         let t = term(20, 3, 1000, b"a1\r\na2\r\na3\r\na4\r\na5");
         let path = tmp("order.txt");
         let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
-        // The trailing newlines scroll every live line into history: this task's stop helper
-        // writes what has entered history (the screen flush is plan Task 2), and a test ending
-        // a log needs every line to have entered history.
+        // The trailing newlines scroll every live line into history before the stop, so this
+        // test never depends on which screen rows the stop flush happened to add (the blank
+        // rows it flushes are dropped as trailing blanks).
         t.lock().feed(b"\r\nb1\r\nb2\r\nb3\r\nb4\r\n\r\n\r\n");
-        t.lock().finish_log_for_test();
+        assert!(t.lock().stop_log(), "the ordered pane was not logging");
         let ended = h.wait();
         assert_eq!(
             ended.error, None,
@@ -486,7 +548,7 @@ mod tests {
         let path = tmp("cache.txt");
         let before = t.lock().cache_drops;
         let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
-        t.lock().finish_log_for_test();
+        assert!(t.lock().stop_log(), "the cache pane was not logging");
         let ended = h.wait();
         assert_eq!(
             ended.error, None,
@@ -548,7 +610,7 @@ mod tests {
             matches!(err, Err(LogError::AlreadyLogging)),
             "expected AlreadyLogging on the same terminal, got: {err:?}"
         );
-        t.lock().finish_log_for_test();
+        t.lock().stop_log();
         let ended = h.wait();
         assert_eq!(
             ended.error, None,
@@ -556,8 +618,9 @@ mod tests {
             ended.error
         );
         let got = read(&first);
-        // Nothing scrolled into history between starting and stopping this log.
-        assert_eq!(got, "", "the first log file holds: {got}");
+        // Nothing scrolled into history while this log ran; the stop flush writes the
+        // screen rows down to the cursor, which is all the file holds.
+        assert_eq!(got, "one\ntwo\n", "the first log file holds: {got}");
         // The refused call checked the pane before opening, so it never created its file.
         assert!(
             !second.exists(),
@@ -569,8 +632,8 @@ mod tests {
     #[test]
     fn a_refused_start_does_not_touch_the_running_logs_file() {
         // A second start on the pane that already logs to the same path must be refused
-        // before the file is opened. The running log has written nothing this far (no live
-        // hook until plan Task 2), so only the refused call's open could lose "keep me".
+        // before the file is opened. The running log has written nothing this far (nothing
+        // was fed since it started), so only the refused call's open could lose "keep me".
         let t = term(20, 3, 1000, b"one\r\ntwo");
         let path = tmp("keep.txt");
         let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
@@ -585,7 +648,7 @@ mod tests {
             got, "keep me\n",
             "a refused start left the running log's file holding: {got}"
         );
-        t.lock().finish_log_for_test();
+        t.lock().stop_log();
         let ended = h.wait();
         assert_eq!(
             ended.error, None,
@@ -605,10 +668,10 @@ mod tests {
         let path = tmp("seam.txt");
         t.lock().feed(b"\r\n");
         let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
-        // Scroll the rest of the line into history so the stop helper can write the whole line
-        // (the screen flush again belongs to plan Task 2).
+        // Scroll the rest of the wrapped line into history; the stop's screen flush closes
+        // the open line if any of it were still on screen.
         t.lock().feed(b"\r\n\r\n");
-        t.lock().finish_log_for_test();
+        assert!(t.lock().stop_log(), "the seam pane was not logging");
         let ended = h.wait();
         assert_eq!(
             ended.error, None,
@@ -632,7 +695,7 @@ mod tests {
         let t = term(20, 3, 1000, b"a\r\n\r\n\r\n\r\n\r\nb");
         let path = tmp("blanks.txt");
         let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
-        t.lock().finish_log_for_test();
+        assert!(t.lock().stop_log(), "the blanks pane was not logging");
         let ended = h.wait();
         assert_eq!(
             ended.error, None,
@@ -640,7 +703,10 @@ mod tests {
             ended.error
         );
         let got = read(&path);
-        assert_eq!(got, "a\n\n\n", "the blank seam log holds: {got}");
+        // The backfill writes history ("a" and its two scrolled blank rows) at the seam; the
+        // stop flush adds the screen's blank rows and "b" - every blank row the pane held,
+        // once each, and the blank screen rows under the cursor none at all (trailing).
+        assert_eq!(got, "a\n\n\n\n\nb\n", "the blank seam log holds: {got:?}");
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -711,17 +777,17 @@ mod tests {
         let full = Path::new("/dev/full");
         let t = term(20, 3, 1000, b"first\r\nsecond\r\nthird\r\nfourth");
         let h = start_log(&t, full, ExportFormat::Plain).unwrap();
-        // Feed a row into history while the sink is still installed: the writer is ending
-        // on its own (the backfill write failed), with no stop helper involved, and after
-        // its end is reported a send reaching this log must fail.
-        t.lock().feed(b"late\r\n");
+        // The writer is ending on its own (the backfill write failed) with no stop helper
+        // involved, and once its end is reported its receiver is dropped: a bounded wait
+        // first, so a future change that swallowed the error fails here instead of hanging.
         assert!(
             wait_all_logs(Duration::from_secs(5)),
             "expected the errored writer to report its end without a stop helper"
         );
-        // The sink must go because a send to the gone writer failed, not because a stop
-        // helper takes it: run the live hook directly, before any stop helper runs.
-        log_new_rows(&mut t.lock());
+        // Feed rows into history while the sink is still installed: the live hook's send to
+        // the gone writer must fail, and that failure - not any stop helper - must drop the
+        // sink.
+        t.lock().feed(b"late\r\nmore\r\n");
         assert!(
             t.lock().log_path().is_none(),
             "expected the live hook to drop the sink once the writer is gone"
@@ -734,7 +800,7 @@ mod tests {
         );
         // The pane carries on: feeds and another stop never touch a log that is gone.
         t.lock().feed(b"more output\r\n");
-        t.lock().finish_log_for_test();
+        assert!(!t.lock().stop_log(), "the errored log stopped twice");
     }
 
     #[test]
@@ -748,7 +814,7 @@ mod tests {
             !wait_all_logs(Duration::from_millis(100)),
             "expected wait_all_logs to report the running writer"
         );
-        t.lock().finish_log_for_test();
+        assert!(t.lock().stop_log(), "the wait pane was not logging");
         assert!(
             wait_all_logs(Duration::from_secs(2)),
             "expected wait_all_logs to return once every writer ended"
@@ -760,7 +826,422 @@ mod tests {
             ended.error
         );
         let got = read(&path);
-        assert_eq!(got, "w1\n", "the waited log holds: {got}");
+        // The backfill wrote the one history row; the stop flush wrote the three screen
+        // rows, in order.
+        assert_eq!(got, "w1\nw2\nw3\nw4\n", "the waited log holds: {got}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The live hook parses in row-sized slices and writes after every one, so a burst far
+    /// larger than the scrollback is drained by the emulator while the hook is still watching:
+    /// nothing is evicted unseen, and no completeness marker is needed when the log stops.
+    #[test]
+    fn a_burst_larger_than_scrollback_loses_nothing() {
+        let t = term(20, 5, 50, b"");
+        let path = tmp("burst.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        let total = 20_000;
+        let mut burst = String::with_capacity(total * 9);
+        for n in 1..=total {
+            burst.push('L');
+            burst.push_str(&n.to_string());
+            burst.push_str("\r\n");
+        }
+        t.lock().feed(burst.as_bytes());
+        assert!(t.lock().stop_log(), "the burst pane was not logging");
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the burst log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(
+            lines.len(),
+            total,
+            "burst through 50 lines of scrollback must log every line: got {} lines",
+            lines.len()
+        );
+        assert!(
+            !got.contains("[fbterm:"),
+            "no data was lost, so no not-logged marker belongs in the log: {got}"
+        );
+        assert_eq!(
+            lines[0], "L1",
+            "the oldest line of the burst must be logged"
+        );
+        assert_eq!(
+            lines[total - 1],
+            format!("L{total}"),
+            "the newest line must be logged"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A line wider than the terminal is one logical line in the buffer, yet its rows arrive in
+    /// separate feeds when a remote screen streams them and cross batch boundaries as they
+    /// scroll into history. The hook follows the buffer's wrap flags, so the split wrap is
+    /// stitched back into the one line it is.
+    #[test]
+    fn a_wrapped_line_split_across_feeds_is_one_line() {
+        // 20 columns, 3 rows, 2 scrollback lines: the 24-character line wraps onto a second
+        // row; the first newline ends that row and the second scrolls the wrap's head into
+        // history (one hook pass), and the third scrolls its tail in too (the next hook pass),
+        // so the two rows of the one line leave the terminal in two different batches.
+        let t = term(20, 3, 2, b"");
+        let path = tmp("wrap.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        t.lock().feed(b"abcdefghijklmnop");
+        t.lock().feed(b"qrstuvwx");
+        t.lock().feed(b"\r\n");
+        t.lock().feed(b"\r\n");
+        t.lock().feed(b"\r\n");
+        assert!(t.lock().stop_log(), "the wrap pane was not logging");
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the wrap log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "abcdefghijklmnopqrstuvwx\n",
+            "the split wrap log holds: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Colour state lives in the parser, not in a row: the style opens in one feed and the
+    /// line it colours ends (and its row scrolls into history) around the next. Every logged
+    /// line still closes its styles before its newline, whichever batch it left in.
+    #[test]
+    fn ansi_colors_continue_across_batches() {
+        let t = term(20, 3, 2, b"\x1b[0;31mred\r\n\x1b[0;32mgreen\r\n");
+        let path = tmp("ansi.txt");
+        let h = start_log(&t, &path, ExportFormat::Ansi).unwrap();
+        // A blank row now: it scrolls the red row into history (one batch) while the green row
+        // stays on screen, so the two coloured rows leave the pane in two different batches.
+        t.lock().feed(b"\r\n");
+        assert!(t.lock().stop_log(), "the ansi pane was not logging");
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the ansi log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "\x1b[0;31mred\x1b[0m\n\x1b[0;32mgreen\x1b[0m\n",
+            "the ansi log holds: {got:?}"
+        );
+        assert_eq!(
+            got.matches("\x1b[0m").count(),
+            2,
+            "both lines must close their style exactly once before the newline: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Rows written while the pane has no size are held out of the emulator until the first
+    /// [`Terminal::sized`]. Releasing them goes through the same sliced parse and the same hook
+    /// as live output: the whole held release is logged, oldest line first.
+    #[test]
+    fn a_held_release_is_logged_in_full() {
+        let mut t = Terminal::new(
+            GridSize {
+                cols: 20,
+                rows: 5,
+                cell_width: 8.0,
+                cell_height: 16.0,
+                scale: 1.0,
+            },
+            50,
+        );
+        t.hold_until_sized();
+        let t = Arc::new(Mutex::new(t));
+        // The log starts before the held bytes: its backfill has no history to catch up on
+        // (nothing has parsed yet), so every logged line here comes from the release.
+        let path = tmp("held.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        let total = 20_000;
+        let mut burst = String::with_capacity(total * 9);
+        for n in 1..=total {
+            burst.push('L');
+            burst.push_str(&n.to_string());
+            burst.push_str("\r\n");
+        }
+        t.lock().feed(burst.as_bytes());
+        assert!(
+            t.lock().holding(),
+            "the pane released its hold before sized"
+        );
+        assert!(t.lock().sized(), "the held bytes were never parsed");
+        assert!(t.lock().stop_log(), "the held pane was not logging");
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the held log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(
+            lines.len(),
+            total,
+            "held release of 20000 lines must log every line: got {} lines",
+            lines.len()
+        );
+        assert_eq!(
+            lines[0], "L1",
+            "the held rows are the oldest and must be logged first"
+        );
+        assert_eq!(lines[total - 1], format!("L{total}"));
+        assert!(
+            !got.contains("[fbterm:"),
+            "the held release lost nothing, so no marker belongs: {got}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Resizing reflows the buffer, and the live batch may be mid-line at the reflow: the line
+    /// it was building will never continue as it started. The hook seals it at the old width,
+    /// moves the watermark to the new seam, and logging carries on at the new width — the
+    /// file reads as one session that changed width, not as two logs.
+    #[test]
+    fn resize_carries_on_after_the_new_width() {
+        // 12 columns, 3 rows: "aaaaaaaaaaaa bb" wraps onto a second row, so the hook is mid-way
+        // through that line (its head scrolled into history) when the pane widens to 20 and
+        // "after" is typed. The cut ends the old-width head; from the new seam the reflowed
+        // line is written whole at the new width, and "ddd" and "after" follow in order.
+        let t = term(12, 3, 200, b"");
+        let path = tmp("resize.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        t.lock().feed(b"aaaaaaaaaaaa bb\r\nddd\r\n");
+        t.lock().resize(cold_tests::size(20, 3));
+        t.lock().feed(b"after\r\n");
+        assert!(t.lock().stop_log(), "the resized pane was not logging");
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the resized log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "aaaaaaaaaaaa\naaaaaaaaaaaa bb\nddd\nafter\n",
+            "after the resize the log must carry on: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// What is typed into the alternate screen — editors, pagers — is not part of the pane's
+    /// shell history, and it never enters the log: only rows of the normal screen do.
+    #[test]
+    fn alternate_screen_output_is_not_logged() {
+        // Four normal rows, so one stands in history (logged at once) while three stay on
+        // screen (logged by the stop flush once the pane leaves the alternate screen again).
+        // The alternate program fills five alternate rows: were the hook to log from the wrong
+        // grid, its scrolled rows would arrive in batches even while the pane is on 1049h.
+        let t = term(20, 3, 1000, b"keep\r\nback\r\nthird\r\nfourth");
+        let path = tmp("alt.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        t.lock()
+            .feed(b"\x1b[?1049heditor\r\nnoise\r\npager\r\noutput\r\n");
+        t.lock().feed(b"\x1b[?1049l");
+        assert!(t.lock().stop_log(), "the alt pane was not logging");
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the alt log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "keep\nback\nthird\nfourth\n",
+            "the alt log holds: {got:?}"
+        );
+        assert!(
+            !got.contains("editor") && !got.contains("noise"),
+            "alternate screen text must never reach the log: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// When the log stops, everything on the screen down to and including the cursor's line
+    /// joins the file: what a viewer can see is what the log holds. Below the cursor there is
+    /// nothing yet, and above it the rows are already history or were sent while live.
+    #[test]
+    fn stop_writes_the_screen_down_to_the_cursor() {
+        let t = term(20, 5, 50, b"in history\r\n");
+        let path = tmp("flush.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        // "right here" has no newline: the cursor sits on it, and it is the last row the stop
+        // must write. Below the cursor there is nothing, and the blank row between the first
+        // two lines is on screen too, so it belongs in the file.
+        t.lock().feed(b"below the cursor\r\nright here");
+        assert!(t.lock().stop_log(), "the flushing pane was not logging");
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the flushing log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "in history\nbelow the cursor\nright here\n",
+            "the screen flush wrote: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A pane closed while its log is still live must not leave a half-written file behind:
+    /// dropping the terminal stops the log, which writes the screen and tells the writer to
+    /// close. The file ends in the complete state [`LogHandle::wait`] reports.
+    #[test]
+    fn dropping_the_terminal_finishes_the_log() {
+        let t = term(20, 5, 50, b"");
+        let path = tmp("dropped.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        t.lock().feed(b"last\r\n");
+        drop(t);
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the dropped terminal's log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(got, "last\n", "the dropped terminal's log holds: {got:?}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The backfill task holds the terminal weakly and runs on the log writer thread. If the
+    /// pane closes while it runs, the last strong reference can be the one its between-chunks
+    /// hook drops — so the terminal, and with it the log's stop, runs on that very thread,
+    /// sending batches into the channel this thread has not started reading yet. Sends must
+    /// not block, the queued finish must still close the file, and the weak references back
+    /// into the terminal must neither resurrect it nor dangle.
+    #[test]
+    fn dropping_the_terminal_on_the_writer_thread_still_finishes_the_log() {
+        // 3 rows: h1 and h2 stand in history below the seam, h3, h4 and "cur" are screen rows.
+        // The hook releases the terminal after the pair's first chunk: h1 is written, h2 gets
+        // named in a marker, and the screen rows arrive as batches queued from this thread.
+        let t = term(20, 3, 50, b"h1\r\nh2\r\nh3\r\nh4\r\ncur");
+        let weak = Arc::downgrade(&t);
+        let seam = seam_line(&t.lock());
+        assert_eq!(seam, 2, "the two history rows sit below the seam");
+        let path = tmp("drop-on-writer.txt");
+        let mut out = BufWriter::new(std::fs::File::create(&path).unwrap());
+        let (tx, rx) = mpsc::channel();
+        t.lock().log = Some(Sink {
+            path: path.clone(),
+            tx,
+            watermark: seam,
+            lines: export::LineWriter::new(false),
+        });
+        // The pane's last strong reference lives in the hook below: the terminal drops inside
+        // it, on the writer thread, between backfill chunks.
+        let mut strong = Some(t);
+        let worker_weak = weak.clone();
+        let mut error: Option<String> = None;
+        let worker = thread::Builder::new()
+            .name("fbterm-log-writer".into())
+            .spawn(move || {
+                let mut hook = || drop(strong.take());
+                backfill(
+                    &worker_weak,
+                    &mut out,
+                    false,
+                    seam,
+                    1,
+                    &mut hook,
+                    &mut error,
+                );
+                while let Ok(batch) = rx.recv() {
+                    match batch {
+                        Batch::Text(text) => {
+                            if let Err(e) = write_flush(&mut out, &text) {
+                                error = Some(e.to_string());
+                                break;
+                            }
+                        }
+                        Batch::Finish => break,
+                    }
+                }
+                drop(out);
+                error.unwrap_or_default()
+            })
+            .expect("spawning the test's log writer thread failed");
+        let message = worker.join().expect("the backfill thread panicked");
+        assert_eq!(message, "", "the writer-thread run failed: {message}");
+        let got = read(&path);
+        // The drop lands between chunks: h2 never gets its chunk, so the run names it. The
+        // stop's batches — queued from this very thread before its own receiver loop starts —
+        // arrive after it: the screen rows follow, in order, and Finish closes the file.
+        assert_eq!(
+            got, "h1\n[fbterm: 1 lines not logged]\nh3\nh4\ncur\n",
+            "a log dropped on the log writer thread must still finish its log: {got:?}"
+        );
+        assert!(
+            weak.upgrade().is_none(),
+            "the backfill must not leave a terminal alive behind a dangling writer"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Without a log the parser must advance in one call like it always has — the slice loop
+    /// is only for when a sink exists, and a feed adds exactly one generation whether or not
+    /// that sink split its bytes into slices.
+    #[test]
+    fn feed_without_a_log_parses_in_one_slice() {
+        let mut t = Terminal::new(
+            GridSize {
+                cols: 20,
+                rows: 5,
+                cell_width: 8.0,
+                cell_height: 16.0,
+                scale: 1.0,
+            },
+            1000,
+        );
+        for _ in 0..4 {
+            t.feed(&[b'x'; 1024]);
+        }
+        assert_eq!(
+            t.generation(),
+            4,
+            "a feed with no log must parse in one advance: got generation {}",
+            t.generation()
+        );
+        let t = Arc::new(Mutex::new(t));
+        let path = tmp("quiet.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        for _ in 0..4 {
+            t.lock().feed(&[b'x'; 1024]);
+        }
+        assert!(t.lock().stop_log(), "the quiet pane was not logging");
+        assert_eq!(
+            t.lock().generation(),
+            8,
+            "a feed with a log must also add exactly one generation per feed"
+        );
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the quiet log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        // The 8192 x's never got a newline: the emulator holds them as 410 rows, the first 409
+        // all soft-wrap rows of the one logical line they make, so the hook stitches them back
+        // whole — the file is that line, once, with no row counted twice across the seam, the
+        // sliced feeds, and the stop flush.
+        assert_eq!(
+            got,
+            "x".repeat(8192) + "\n",
+            "the sliced feeds must stitch the never-terminated line back whole"
+        );
         std::fs::remove_file(&path).unwrap();
     }
 }
