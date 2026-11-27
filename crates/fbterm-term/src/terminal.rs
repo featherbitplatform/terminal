@@ -214,6 +214,15 @@ fn dims(size: GridSize) -> Dims {
     }
 }
 
+/// The offset of a complete `ESC[3J` (the scrollback purge, `clear`'s third byte-pair) inside
+/// a log slice, or `None`. A purge split across the slice's start is already being parsed - the
+/// parser is a byte-stream state machine, so continuing it mid-sequence is safe, and the hook
+/// ran before its bytes advanced - and one split across the slice's end is found whole by the
+/// next slice.
+fn history_clear_at(window: &[u8]) -> Option<usize> {
+    window.windows(4).position(|w| w == b"\x1b[3J")
+}
+
 /// Ids handed to [`crate::images`] for decoded-image accounting, one per terminal ever made.
 static NEXT_IMAGE_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -250,6 +259,10 @@ pub struct Terminal {
     /// outside feathercritty).
     #[cfg(test)]
     pub(crate) cache_drops: usize,
+    /// Times the parser advanced over this terminal, counting both arms of
+    /// [`Self::advance_and_log`] (test: proves a feed with no log parses in one advance).
+    #[cfg(test)]
+    pub(crate) advances: usize,
 }
 
 pub type SharedTerminal = Arc<Mutex<Terminal>>;
@@ -291,6 +304,8 @@ impl Terminal {
             generation: 0,
             #[cfg(test)]
             cache_drops: 0,
+            #[cfg(test)]
+            advances: 0,
         }
     }
 
@@ -312,6 +327,18 @@ impl Terminal {
         self.advance_and_log(bytes);
     }
 
+    /// Add one to the advance counter the tests read (a no-op outside test builds, where the
+    /// compiler removes the call entirely). [`Self::advance_and_log`] calls it at each of its
+    /// two `parser.advance` sites.
+    #[cfg(test)]
+    fn count_advance(&mut self) {
+        self.advances += 1;
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn count_advance(&mut self) {}
+
     /// Advance the parser over `bytes`, logging the rows each slice moves into history.
     ///
     /// With a log installed the bytes are parsed in slices a screen of scrollback wide, running
@@ -319,16 +346,42 @@ impl Terminal {
     /// would evict the oldest rows while they were still unseen by the hook, and a live log may
     /// not lose them. A slice is at most one scrollback-worth of new rows, so the newest
     /// `scrollback_lines` rows are always in history when the hook runs and none enters
-    /// history unseen. Without a log the single-advance fast path stays, and either way one
-    /// feed is exactly one generation bump.
+    /// history unseen. A slice also ends just before each `ESC[3J` it contains, so the hook
+    /// sees the rows an `ESC[2J` scrolled in before the purge wipes them. Without a log the
+    /// single-advance fast path stays, and either way one feed is exactly one generation bump.
     fn advance_and_log(&mut self, bytes: &[u8]) {
         if self.log.is_none() {
+            self.count_advance();
             self.parser.advance(&mut self.term, bytes);
         } else {
+            // The bound is in rows of scrollback: a slice moves at most one scrollback-worth of
+            // new rows. Its floor of one row is as small as a bound can get, and a pane with
+            // less scrollback than screen height has passed it already: a single byte there can
+            // scroll a whole screen - more rows than the scrollback keeps - and the evicted
+            // oldest enter the file under a not-logged marker. No byte bound helps a scrollback
+            // shorter than a screen.
             let slice_len = (self.scrollback_limit() / self.term.grid().screen_lines()).max(1);
-            for chunk in bytes.chunks(slice_len) {
-                self.parser.advance(&mut self.term, chunk);
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                let window = &rest[..rest.len().min(slice_len)];
+                // A `clear` (`ESC[H ESC[2J ESC[3J`) scrolls the shown rows into history with
+                // ED 2, and `ESC[3J` then purges exactly those rows - in one slice, before the
+                // hook could write them. End the slice just short of the purge so they are
+                // logged first: the purge leaves `scrolled_lines` where it stands, so the
+                // watermark still counts the rows that come after it. `ESC c` also empties the
+                // screen, but by resetting the grid to the zero the seam re-anchors on, so its
+                // rows are dropped unlogged and marker-free.
+                let take = match history_clear_at(window) {
+                    // The purge opens this slice: advance it alone, hook after.
+                    Some(0) => 4,
+                    // End the slice just short of the purge; the next one opens on it.
+                    Some(p) => p,
+                    None => window.len(),
+                };
+                self.count_advance();
+                self.parser.advance(&mut self.term, &window[..take]);
                 crate::log::log_new_rows(self);
+                rest = &rest[take..];
             }
         }
         self.generation += 1;
@@ -669,7 +722,26 @@ impl Terminal {
     pub fn resize(&mut self, size: GridSize) {
         self.shared.lock().size = size;
         let (cell_w, cell_h) = size.physical_cell();
-        let cols_before = self.term.grid().columns();
+        let (cols_before, rows_before) = {
+            let g = self.term.grid();
+            (g.columns(), g.screen_lines())
+        };
+        let new_cols = usize::from(size.cols.max(1));
+        let new_rows = usize::from(size.rows.max(1));
+        // A log is the only reason to split the resize in two. When rows and columns change at
+        // once, one resize at the new width reflows the very rows the height change is pushing
+        // into history while none of them has been logged yet: they land below the new seam and
+        // are lost silently. At the old width they enter history, get logged as they arrive, and
+        // only then does the width change reflow what remains, with the cut moving the
+        // watermark to the new seam. Without a sink the single resize stands exactly as always.
+        let both_dims = self.log.is_some() && new_cols != cols_before && new_rows != rows_before;
+        if both_dims {
+            self.term.resize(Dims {
+                cols: cols_before,
+                rows: new_rows,
+            });
+            crate::log::log_new_rows(self);
+        }
         self.term.resize(dims(size));
         self.term.set_cell_pixel_size(cell_w, cell_h);
         // A width change reflows the grid, and with it the stable lines the log tracks: cut the
