@@ -359,7 +359,11 @@ impl Terminal {
             // less scrollback than screen height has passed it already: a single byte there can
             // scroll a whole screen - more rows than the scrollback keeps - and the evicted
             // oldest enter the file under a not-logged marker. No byte bound helps a scrollback
-            // shorter than a screen.
+            // shorter than a screen. The same marking covers a synchronized update (`CSI ? 2026
+            // h` through `l`): the parser defers the block's actions and applies them together,
+            // so a burst or a clear packed into one block can move more than one slice's worth
+            // of rows before any hook runs — those rows enter history unseen of the hook and the
+            // marker names them, exactly as an oversized scroll does.
             let slice_len = (self.scrollback_limit() / self.term.grid().screen_lines()).max(1);
             let mut rest = bytes;
             while !rest.is_empty() {

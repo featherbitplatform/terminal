@@ -169,7 +169,7 @@ pub fn start_log(
     // and `unbounded_channel` are gone).
     let (tx, rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
-    let seam = {
+    let start = {
         let mut t = terminal.lock();
         if t.log.is_some() {
             // The window the pre-check left open: a log started on this pane since. It keeps
@@ -180,13 +180,22 @@ pub fn start_log(
             return Err(LogError::NoScrollback);
         }
         let seam = seam_line(&t);
+        // Where this lock leaves the backfill, seam together with the oldest line below it
+        // and the width the seam was cut for: a resize in the gap before the writer thread
+        // reaches its own first lock must match against all three there (see [`backfill`]).
+        let g = export::normal_grid(&t);
+        let start = BackfillStart {
+            seam,
+            oldest: g.scrolled_lines() - g.history_size() as i64,
+            cols: g.columns(),
+        };
         t.log = Some(Sink {
             path: path.to_path_buf(),
             tx,
             watermark: seam,
             lines: export::LineWriter::new(format.colors()),
         });
-        seam
+        start
     };
     let colors = format.colors();
     let log_path = path.to_path_buf();
@@ -195,7 +204,7 @@ pub fn start_log(
     *RUNNING.lock() += 1;
     let spawned = thread::Builder::new()
         .name("fbterm-log-writer".into())
-        .spawn(move || run_writer(weak, rx, file, log_path, colors, seam, done_tx));
+        .spawn(move || run_writer(weak, rx, file, log_path, colors, start, done_tx));
     if let Err(e) = spawned {
         let mut running = RUNNING.lock();
         *running -= 1;
@@ -241,7 +250,7 @@ fn run_writer(
     file: File,
     path: PathBuf,
     colors: bool,
-    seam: i64,
+    start: BackfillStart,
     done: Sender<LogEnded>,
 ) {
     let mut out = BufWriter::new(file);
@@ -250,9 +259,12 @@ fn run_writer(
         &term,
         &mut out,
         colors,
-        seam,
+        &start,
         export::CHUNK_ROWS,
-        &mut || {},
+        &mut BackfillHooks {
+            before: &mut || {},
+            between: &mut || {},
+        },
         &mut error,
     );
     while error.is_none() {
@@ -282,24 +294,52 @@ fn run_writer(
 }
 
 /// Stable lines `[oldest history line, seam)` written to `out`: `chunk` rows at a time, the
-/// terminal locked and released exactly like an export run, with `between` called between
-/// chunks (with the lock released) — [`start_log`]'s writer uses [`export::CHUNK_ROWS`] and
-/// nothing between; the resize test drives tiny chunks and resizes in the hook, as `export`'s
-/// does. Formats through a `LineWriter` of this thread's own: the seam is a line boundary, so
-/// the batches that follow need no state from this writer, and the thread never touches the
-/// terminal lock while a batch could arrive. A resize mid-backfill reflowed the rows, so the
-/// rest of the history gets the not-logged marker and the live rows carry on (the design
-/// accepts the lines lost around a resize); rows the history already dropped, and rows a pane
-/// that closed mid-run never let the run reach, enter the marker too.
+/// The grid as [`start_log`]'s lock left it for the backfill: the seam, the oldest stable
+/// line below it, and the width the seam was computed at — all recorded in that one lock.
+/// A resize that runs in the gap between that lock and the backfill's own first lock
+/// changes what the run finds against all three at once; every difference is the run's to
+/// account for (see [`backfill`]).
+struct BackfillStart {
+    seam: i64,
+    oldest: i64,
+    cols: usize,
+}
+
+/// The points where [`backfill`] calls its driver back with the terminal lock released.
+/// [`start_log`]'s writer has nothing to do at either; the tests plant their work in the
+/// windows a production run leaves open: a resize before the first lock, a terminal dropped
+/// between chunks.
+struct BackfillHooks<'a> {
+    before: &'a mut dyn FnMut(),
+    between: &'a mut dyn FnMut(),
+}
+
+/// Stable lines `[oldest history line, seam)` written to `out`: `chunk` rows at a time, the
+/// terminal locked and released exactly like an export run, with `hooks.before` called once
+/// before the first lock and `hooks.between` after every chunk (both with the lock
+/// released) — [`start_log`]'s writer uses [`export::CHUNK_ROWS`], nothing before and
+/// nothing between; the resize tests drive tiny chunks and resize or drop the terminal in
+/// the hooks, as `export`'s does. `start` is where [`start_log`]'s lock left the run: when
+/// the width differs at this run's first lock a resize ran in that gap and reflowed the
+/// very rows below the seam unseen, so the run ends exactly like a resize between chunks —
+/// counting too the rows the reflow dropped off the oldest end, which `write_stable_rows`
+/// will never find here and a bare `seam - next` would not cover. Formats through a
+/// `LineWriter` of this thread's own: the seam
+/// is a line boundary, so the batches that follow need no state from this writer, and the
+/// thread never touches the terminal lock while a batch could arrive. A resize mid-backfill
+/// reflowed the rows, so the rest of the history gets the not-logged marker and the live rows
+/// carry on (the design accepts the lines lost around a resize); rows the history already
+/// dropped, and rows a pane that closed mid-run never let the run reach, enter the marker too.
 fn backfill(
     term: &Weak<Mutex<Terminal>>,
     out: &mut BufWriter<File>,
     colors: bool,
-    seam: i64,
+    start: &BackfillStart,
     chunk: i64,
-    between: &mut dyn FnMut(),
+    hooks: &mut BackfillHooks,
     error: &mut Option<String>,
 ) {
+    (hooks.before)();
     // The pane closed before this run got the terminal: the file ends with whatever the stop's
     // batches carry, and the history rows below the seam are gone unmarked — a pane that closed
     // this fast showed those rows in no viewer either.
@@ -313,13 +353,24 @@ fn backfill(
         (g.columns(), scrolled - g.history_size() as i64)
     };
     drop(arc);
+    let seam = start.seam;
     let mut lines = export::LineWriter::new(colors);
     let mut reader = RowReader::new();
     let mut buf = String::new();
     let mut skipped = 0i64;
-    let mut resized = false;
+    // A resize between `start_log`'s seam lock and this lock reflowed the below-seam rows at
+    // a width the seam never counted: at this run's first lock the difference is treated
+    // exactly like the between-chunks resize below — the run ends here, and its whole
+    // below-seam range enters the marker. The reflow also merged rows and moved the
+    // history's oldest line up: the rows off that end are past `write_stable_rows`' reach
+    // from here on, so they count into the marker now, where the recorded start still says
+    // how many the run was meant to address.
+    let mut resized = cols != start.cols;
+    if resized {
+        skipped = (next - start.oldest).max(0);
+    }
     let mut pane_gone = false;
-    while next < seam && error.is_none() {
+    while !resized && next < seam && error.is_none() {
         let stop = (next + chunk.max(1)).min(seam);
         // The pane closed between chunks: the terminal, and with it these history rows, is
         // gone for good. The stop already queued its batches; this run ends and names the
@@ -344,7 +395,7 @@ fn backfill(
         }
         buf.clear();
         if next < seam && error.is_none() {
-            between();
+            (hooks.between)();
         }
     }
     // End the run at a line boundary: the seam is a cut, not an end (live lines always
@@ -474,7 +525,10 @@ pub(crate) fn stop(t: &mut Terminal) -> bool {
 /// reflowed row at or above the cursor was written once and will be written whole again from
 /// the new width, as the file's two halves meet at the seam exactly once. A long wrapped line
 /// that breaks into more rows at the new width is written whole on both sides of the seam, so
-/// the file can show such a line twice across a width change — the design accepts it.
+/// the file can show such a line twice across a width change — the design accepts it. So too
+/// can a resize that grows rows while shrinking columns repeat rows the height change pulls
+/// back down from history: once the seam re-anchors at the larger viewport, those rows fall
+/// above it again and are written a second time from the new width.
 pub(crate) fn resize_cut(t: &mut Terminal) {
     let seam = seam_line(t);
     let Some(sink) = t.log.as_mut() else { return };
@@ -741,12 +795,19 @@ mod tests {
             &weak,
             &mut out,
             true,
-            seam,
+            &BackfillStart {
+                seam,
+                oldest: 0,
+                cols: 10,
+            },
             1,
-            &mut || {
-                if let Some(arc) = weak.upgrade() {
-                    arc.lock().resize(crate::cold_tests::size(12, 3));
-                }
+            &mut BackfillHooks {
+                before: &mut || {},
+                between: &mut || {
+                    if let Some(arc) = weak.upgrade() {
+                        arc.lock().resize(crate::cold_tests::size(12, 3));
+                    }
+                },
             },
             &mut error,
         );
@@ -1172,9 +1233,16 @@ mod tests {
                     &worker_weak,
                     &mut out,
                     false,
-                    seam,
+                    &BackfillStart {
+                        seam,
+                        oldest: 0,
+                        cols: 20,
+                    },
                     1,
-                    &mut hook,
+                    &mut BackfillHooks {
+                        before: &mut || {},
+                        between: &mut hook,
+                    },
                     &mut error,
                 );
                 while let Ok(batch) = rx.recv() {
@@ -1369,6 +1437,85 @@ mod tests {
         assert!(
             !got.contains("[fbterm:"),
             "the clear lost nothing, so no marker belongs in the log: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `start_log` records the seam in its install lock; the writer thread reaches the grid a
+    /// moment later. A resize that runs in that gap reflows exactly the rows below the seam —
+    /// merging wrapped ones and lifting the history's oldest line — before anyone has logged
+    /// them, and until the backfill locked, nothing could tell the difference: the run read a
+    /// grid consistent with itself and the below-seam row left the file silently, marker
+    /// included not. The seam's lock now records where it left the run (seam, oldest line,
+    /// width) and the first lock treats every difference like the resize between chunks it
+    /// is: the marker names the rows, whatever their count.
+    #[test]
+    fn a_resize_before_the_backfill_starts_is_not_silent() {
+        // 10 columns, 6 rows: "r3abcdefghijklm" wraps onto a second row, and after the last
+        // newline r1 stands in the history below the seam. The new before-first-lock hook
+        // resizes the pane to 30x3 — columns and rows at once — before the run has locked
+        // anything, exactly where the production race puts it, with a sink installed so the
+        // resize logs the live rows the way a running pane would.
+        let t = term(
+            10,
+            6,
+            1000,
+            b"r1\r\nr2\r\nr3abcdefghijklm\r\nr4\r\nr5\r\n$ ",
+        );
+        let path = tmp("pre-backfill.txt");
+        let weak = Arc::downgrade(&t);
+        let seam = seam_line(&t.lock());
+        assert_eq!(seam, 1, "r1 stands in the history below the seam");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut out = BufWriter::new(file);
+        let (tx, _rx) = mpsc::channel();
+        t.lock().log = Some(Sink {
+            path: path.clone(),
+            tx,
+            watermark: seam,
+            lines: export::LineWriter::new(false),
+        });
+        let mut error = None;
+        backfill(
+            &weak,
+            &mut out,
+            false,
+            &BackfillStart {
+                seam,
+                oldest: 0,
+                cols: 10,
+            },
+            1,
+            &mut BackfillHooks {
+                before: &mut || {
+                    if let Some(arc) = weak.upgrade() {
+                        arc.lock().resize(crate::cold_tests::size(30, 3));
+                    }
+                },
+                between: &mut || {},
+            },
+            &mut error,
+        );
+        drop(out);
+        assert_eq!(
+            error, None,
+            "the pre-backfill resize run stopped early with: {error:?}"
+        );
+        let got = read(&path);
+        assert!(
+            got.contains("r1") || got.contains("[fbterm:"),
+            "a resize before the backfill's first lock must log r1 or mark it lost, and this \
+             run left neither in the file: {got:?}"
+        );
+        assert_eq!(
+            got, "[fbterm: 1 lines not logged]\n",
+            "the reflowed row below the seam must enter the file as exactly one named row: \
+             {got:?}"
         );
         std::fs::remove_file(&path).unwrap();
     }
