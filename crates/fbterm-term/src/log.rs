@@ -134,8 +134,9 @@ pub(crate) struct Sink {
 /// Start writing `terminal`'s output to `path`: the file is created or truncated (the save
 /// dialog already confirmed replacing), the history below the seam is written to it, and every
 /// row that later enters scrollback is appended, plain text or with colors as `format` says.
-/// Gzip names are refused (a live log must stay readable), and so are a terminal that already
-/// logs or keeps no scrollback to log from.
+/// Gzip names are refused (a live log must stay readable), and so are a pane that already
+/// logs or keeps no scrollback to log from: both checks run before the file is touched (and
+/// again under the install lock), so a refused start never truncates a running log's file.
 pub fn start_log(
     terminal: &SharedTerminal,
     path: &Path,
@@ -144,7 +145,20 @@ pub fn start_log(
     if format.gzip() {
         return Err(LogError::Compressed);
     }
-    // Create or truncate before taking the lock: the pane keeps running while the file opens,
+    // Refuse a busy or history-less pane before opening: this very path may be the running
+    // log's own file, and a refused call must not truncate it. The pane can change between
+    // this lock and the install lock, so the checks run again there; in that window the file
+    // is already open, and replacing it is what the save dialog confirmed.
+    {
+        let t = terminal.lock();
+        if t.log.is_some() {
+            return Err(LogError::AlreadyLogging);
+        }
+        if t.scrollback_limit() == 0 {
+            return Err(LogError::NoScrollback);
+        }
+    }
+    // Create or truncate outside the lock: the pane keeps running while the file opens,
     // and opening is the one step that can fail on the caller.
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -161,6 +175,8 @@ pub fn start_log(
     let seam = {
         let mut t = terminal.lock();
         if t.log.is_some() {
+            // The window the pre-check left open: a log started on this pane since. It keeps
+            // running; this call is refused, and its already-opened (empty) file stays put.
             return Err(LogError::AlreadyLogging);
         }
         if t.scrollback_limit() == 0 {
@@ -247,6 +263,10 @@ fn run_writer(
             Err(_) => break,
         }
     }
+    // Let go of the receiver first: once this writer reports its end, a send reaching this
+    // log must fail immediately (that failure is what drops the sink), and queued batches
+    // are gone either way.
+    drop(rx);
     // Flush the remainder and close the file before reporting: after wait() the caller reads
     // or removes this path.
     drop(out);
@@ -305,8 +325,10 @@ fn backfill(
         }
         buf.clear();
     }
-    // End the backfill at a line boundary: close a wrapped row if a resize stopped the run in
-    // the middle of one, then mark everything the file will not hold.
+    // End the run at a line boundary: the seam is a cut, not an end (live lines always
+    // follow it), so the empty lines held back go out now and no style is left hanging open
+    // across the cut; finish then closes a wrapped row, if a resize stopped the run mid-line.
+    lines.seal(&mut buf);
     lines.finish(&mut buf);
     let missing = skipped + if resized { seam - next } else { 0 };
     if missing > 0 {
@@ -317,6 +339,11 @@ fn backfill(
         && let Err(e) = write_flush(out, &buf)
     {
         *error = Some(e.to_string());
+    }
+    // The run read every history block: let go of what the read cache kept of them, once,
+    // exactly like [`export::export_chunked`] does after its reads.
+    if let Some(arc) = term.upgrade() {
+        arc.lock().drop_history_cache();
     }
 }
 
@@ -435,6 +462,29 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// An export run lets go of the history read cache when done (`export`'s test of the same
+    /// name); a log backfill reads the same blocks and must do the same.
+    #[test]
+    fn the_backfill_drops_the_history_read_cache() {
+        let t = term(20, 3, 1000, b"c1\r\nc2\r\nc3\r\nc4");
+        let path = tmp("cache.txt");
+        let before = t.lock().cache_drops;
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        t.lock().finish_log_for_test();
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the cache test log stopped early with: {:?}",
+            ended.error
+        );
+        assert_eq!(
+            t.lock().cache_drops,
+            before + 1,
+            "expected the backfill to drop the history read cache once"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn gzip_names_are_refused() {
         let t = term(20, 3, 1000, b"");
@@ -451,14 +501,19 @@ mod tests {
     fn zero_scrollback_is_refused() {
         let t = term(20, 3, 0, b"");
         let path = tmp("z.txt");
+        // The save dialog created the file before this call; the refusal happens before the
+        // open, so it leaves the file, and the pane, untouched.
+        std::fs::write(&path, "dialog\n").unwrap();
         let err = start_log(&t, &path, ExportFormat::Plain);
         assert!(
             matches!(err, Err(LogError::NoScrollback)),
             "expected NoScrollback for scrollback 0, got: {err:?}"
         );
-        // The save dialog confirmed the file before this call, so the file may exist; it stays
-        // empty, and the pane is not logging.
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        let got = read(&path);
+        assert_eq!(
+            got, "dialog\n",
+            "a refused start changed the confirmed file: {got}"
+        );
         assert!(
             t.lock().log_path().is_none(),
             "a refused log left a sink behind"
@@ -487,8 +542,41 @@ mod tests {
         let got = read(&first);
         // Nothing scrolled into history between starting and stopping this log.
         assert_eq!(got, "", "the first log file holds: {got}");
+        // The refused call checked the pane before opening, so it never created its file.
+        assert!(
+            !second.exists(),
+            "a refused start created the second file anyway"
+        );
         std::fs::remove_file(&first).unwrap();
-        std::fs::remove_file(&second).unwrap();
+    }
+
+    #[test]
+    fn a_refused_start_does_not_touch_the_running_logs_file() {
+        // A second start on the pane that already logs to the same path must be refused
+        // before the file is opened. The running log has written nothing this far (no live
+        // hook until plan Task 2), so only the refused call's open could lose "keep me".
+        let t = term(20, 3, 1000, b"one\r\ntwo");
+        let path = tmp("keep.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        std::fs::write(&path, "keep me\n").unwrap();
+        let err = start_log(&t, &path, ExportFormat::Plain);
+        assert!(
+            matches!(err, Err(LogError::AlreadyLogging)),
+            "expected AlreadyLogging on the logging pane's own path, got: {err:?}"
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "keep me\n",
+            "a refused start left the running log's file holding: {got}"
+        );
+        t.lock().finish_log_for_test();
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the running log stopped early with: {:?}",
+            ended.error
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -519,6 +607,27 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    #[test]
+    fn blank_lines_before_the_seam_are_logged() {
+        // "a", two blank lines, then "b": the three history rows all sit below the seam
+        // (the blank rows scrolled in before "b" became the live row). The backfill trims
+        // them as trailing blanks of its own run, but the seam is a cut mid-log: the blanks
+        // sit between "a" and the live lines, so they must reach the file.
+        let t = term(20, 3, 1000, b"a\r\n\r\n\r\n\r\n\r\nb");
+        let path = tmp("blanks.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        t.lock().finish_log_for_test();
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the blank log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(got, "a\n\n\n", "the blank seam log holds: {got}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_write_error_ends_the_log_with_its_message() {
@@ -533,16 +642,26 @@ mod tests {
         let full = Path::new("/dev/full");
         let t = term(20, 3, 1000, b"first\r\nsecond\r\nthird\r\nfourth");
         let h = start_log(&t, full, ExportFormat::Plain).unwrap();
-        t.lock().finish_log_for_test();
+        // Feed a row into history while the sink is still installed: the writer is ending
+        // on its own (the backfill write failed), with no stop helper involved, and after
+        // its end is reported a send reaching this log must fail.
+        t.lock().feed(b"late\r\n");
+        assert!(
+            wait_all_logs(Duration::from_secs(5)),
+            "expected the errored writer to report its end without a stop helper"
+        );
+        // The sink must go because a send to the gone writer failed, not because a stop
+        // helper takes it: run the live hook directly, before any stop helper runs.
+        log_new_rows(&mut t.lock());
+        assert!(
+            t.lock().log_path().is_none(),
+            "expected the live hook to drop the sink once the writer is gone"
+        );
         let ended = h.wait();
         assert!(
             ended.error.is_some(),
             "expected a writer error from a full device, got: {:?}",
             ended.error
-        );
-        assert!(
-            t.lock().log_path().is_none(),
-            "expected the sink gone after the write error"
         );
         // The pane carries on: feeds and another stop never touch a log that is gone.
         t.lock().feed(b"more output\r\n");

@@ -382,10 +382,10 @@ impl LineWriter {
     /// Cut the file at a safe point while the line being built stays open: write the empty
     /// lines held back so none is lost at the cut, and with colors write a reset so no style
     /// is left open there (and clear the record of the style, so whatever continues the open
-    /// line carries its colors itself). No newline is written for the open line, and its text
-    /// so far goes out, reset if it is styled, when the line ends. The resize hook (plan Task
-    /// 2) cuts the file where a resize moved the stable lines.
-    #[allow(dead_code)] // the resize hook of plan Task 2 calls this
+    /// line carries its colors itself, and the line's own end adds no second reset). No
+    /// newline is written for the open line, and its text so far goes out, reset if it is
+    /// styled, when the line ends. The log's backfill cuts at the seam (plan [`crate::log`]);
+    /// the resize hook (plan Task 2) cuts the file where a resize moved the stable lines.
     pub(crate) fn seal(&mut self, out: &mut String) {
         for _ in 0..self.empty {
             out.push('\n');
@@ -395,6 +395,7 @@ impl LineWriter {
             out.push_str("\x1b[0m");
             self.style = None;
             self.key = None;
+            self.keep_styled = false;
         }
     }
 }
