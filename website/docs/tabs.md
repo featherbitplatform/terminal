@@ -86,9 +86,9 @@ In normal use every line reaches the file. In these rare cases a line `[fbterm: 
 - Scrollback set below the pane's own height, where a whole screenful can scroll out before the log catches up.
 - A program clearing the screen and history inside one synchronized update, before the screen's lines were written.
 - A burst larger than the scrollback inside one synchronized update, which enters history in one step.
-- A terminal reset (`reset`) drops the screen without logging it — the lines already scrolled into history are written first, and only the rows the reset wipes from the screen are lost — without a marker line.
+- A terminal reset (`reset`) drops the rows on the screen without logging them and without a marker line; the lines already in history are written first.
 - A resize right after logging starts may mark some of the history the writer had not reached as not logged.
-- Closing a pane right after logging starts can leave its oldest history lines unwritten, without a marker line.
+- Closing a pane, or lowering Scrollback lines, right after logging starts can leave the oldest history lines unwritten; a marker line says how many.
 - Changing the width can write a long wrapped line twice, or write again the rows a resize brings back from history.
 
 ## The Welcome tab

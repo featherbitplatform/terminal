@@ -493,6 +493,7 @@ mod tests {
     use crate::tabs::{Pane, Tab, WindowState};
     use fbterm_config::Profile;
     use parking_lot::Mutex;
+    use std::time::Instant;
 
     /// A pane with a placeholder terminal of 100 lines of scrollback (as the export
     /// tests use), titled `title`.
@@ -534,6 +535,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Wait (ten ms between looks, at most five seconds) until the log file at `path`
+    /// contains `needle`. The backfill runs on the writer thread: a test that changes the
+    /// history or stops the log right after starting one must first let the backfill past,
+    /// or it races which rows the run reached.
+    fn wait_for_log_text(path: &Path, needle: &str) {
+        let start = Instant::now();
+        loop {
+            if std::fs::read_to_string(path).is_ok_and(|text| text.contains(needle)) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "BACKFILL WAIT: {needle} never reached {}: the backfill had not written \
+                 it in five seconds",
+                path.display(),
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Answer `Chosen` as the dialog's task would (tests never run the app's tasks): with
@@ -824,6 +845,10 @@ mod tests {
         }
         let dir = dir("scrollback-zero");
         choose(&mut app, wid, a, dir.join("keep.txt"));
+        // The Settings lowering below stops the running log; wait until the backfill has
+        // written the history line the assertions read, so the test never races the writer
+        // for rows it can lose either way (see [`wait_for_log_text`]).
+        wait_for_log_text(&dir.join("keep.txt"), "line 100\n");
         // A 0 setting refuses a new log.
         let saved = app.settings.scrollback_lines;
         assert_ne!(saved, 0, "the test needs a scrollback above 0 to lower");

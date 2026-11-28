@@ -353,8 +353,8 @@ struct BackfillStart {
 
 /// The points where [`backfill`] calls its driver back with the terminal lock released.
 /// [`start_log`]'s writer has nothing to do at either; the tests plant their work in the
-/// windows a production run leaves open: a resize before the first lock, a terminal dropped
-/// between chunks.
+/// windows a production run leaves open: a resize or a history cut before the first lock,
+/// a terminal dropped before the first lock or between chunks.
 struct BackfillHooks<'a> {
     before: &'a mut dyn FnMut(),
     between: &'a mut dyn FnMut(),
@@ -375,7 +375,9 @@ struct BackfillHooks<'a> {
 /// thread never touches the terminal lock while a batch could arrive. A resize mid-backfill
 /// reflowed the rows, so the rest of the history gets the not-logged marker and the live rows
 /// carry on (the design accepts the lines lost around a resize); rows the history already
-/// dropped, and rows a pane that closed mid-run never let the run reach, enter the marker too.
+/// dropped — before this run's first lock, since the first lock counts what stands above the
+/// recorded start, or during the chunks, since `write_stable_rows` reports what its reads
+/// miss — and rows a pane that closed mid-run never let the run reach, enter the marker too.
 fn backfill(
     term: &Weak<Mutex<Terminal>>,
     out: &mut BufWriter<File>,
@@ -386,10 +388,19 @@ fn backfill(
     error: &mut Option<String>,
 ) {
     (hooks.before)();
-    // The pane closed before this run got the terminal: the file ends with whatever the stop's
-    // batches carry, and the history rows below the seam are gone unmarked — a pane that closed
-    // this fast showed those rows in no viewer either.
-    let Some(arc) = term.upgrade() else { return };
+    // The pane closed before this run got the terminal: the whole below-seam range it was
+    // meant to write — `[oldest, seam)` as recorded — is gone with the pane, and the file
+    // ends with the marker naming it, ahead of whatever the stop's batches carry. Silent
+    // here would read as "nothing to log" in a file that only holds live batches.
+    let Some(arc) = term.upgrade() else {
+        let missing = start.seam - start.oldest;
+        if missing > 0
+            && let Err(e) = write_flush(out, &not_logged(missing))
+        {
+            *error = Some(e.to_string());
+        }
+        return;
+    };
     // One lock fixes what the run addresses: the width every row is formatted for, and the
     // oldest stable line still in the history.
     let (cols, mut next) = {
@@ -403,18 +414,24 @@ fn backfill(
     let mut lines = export::LineWriter::new(colors);
     let mut reader = RowReader::new();
     let mut buf = String::new();
-    let mut skipped = 0i64;
+    let mut resized = cols != start.cols;
     // A resize between `start_log`'s seam lock and this lock reflowed the below-seam rows at
     // a width the seam never counted: at this run's first lock the difference is treated
     // exactly like the between-chunks resize below — the run ends here, and its whole
-    // below-seam range enters the marker. The reflow also merged rows and moved the
-    // history's oldest line up: the rows off that end are past `write_stable_rows`' reach
-    // from here on, so they count into the marker now, where the recorded start still says
-    // how many the run was meant to address.
-    let mut resized = cols != start.cols;
-    if resized {
-        skipped = (next - start.oldest).max(0);
+    // below-seam range enters the marker. And so do the rows that are simply gone: lowering
+    // `scrollback_lines`, or a full scrollback evicting under streaming output, moves the
+    // history's oldest line up in that gap, and every row between the recorded start and
+    // this lock's `next` stands below all the rows the run can still read — resized or not,
+    // `write_stable_rows` will never find them from here. The recorded start says how many
+    // the run was meant to address, so every line `next` stood above it enters the marker
+    // now, capped at that range and placed ahead of the run's first rows because these are
+    // the file's oldest omissions; counting them once, before the resize check, keeps the
+    // resize path below from counting them a second time.
+    let cut = (next - start.oldest).max(0).min(seam - start.oldest);
+    if cut > 0 {
+        buf.push_str(&not_logged(cut));
     }
+    let mut skipped = 0i64;
     let mut pane_gone = false;
     while !resized && next < seam && error.is_none() {
         let stop = (next + chunk.max(1)).min(seam);
@@ -1699,6 +1716,115 @@ mod tests {
             got, "[fbterm: 1 lines not logged]\n",
             "the reflowed row below the seam must enter the file as exactly one named row: \
              {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `start_log` records where the history's oldest line stands when it takes the seam;
+    /// lowering `scrollback_lines` (or a full scrollback evicting under streaming output)
+    /// in the gap before the backfill's first lock pulls that line up from under the seam.
+    /// The rows it took are below the row the run first reads, so `write_stable_rows` can
+    /// never find them: without a count of the recorded start they leave the file silent.
+    #[test]
+    fn a_history_cut_before_the_backfill_starts_is_marked() {
+        let _guard = LOG_TEST_LOCK.lock();
+        // 10 columns, 3 rows: the five fed lines scroll "h1", "h2" and "h3" into history.
+        let t = term(10, 3, 1000, b"h1\r\nh2\r\nh3\r\nh4\r\nh5\r\n");
+        let path = tmp("pre-cut.txt");
+        let weak = Arc::downgrade(&t);
+        let seam = seam_line(&t.lock());
+        assert_eq!(seam, 3, "the three fed history lines sit below the seam");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut out = BufWriter::new(file);
+        let mut error = None;
+        backfill(
+            &weak,
+            &mut out,
+            false,
+            &BackfillStart {
+                seam,
+                oldest: 0,
+                cols: 10,
+            },
+            1,
+            &mut BackfillHooks {
+                before: &mut || {
+                    if let Some(arc) = weak.upgrade() {
+                        // Keep one history line: "h1" and "h2" leave in this gap, exactly
+                        // where lowering the setting (or a full scrollback) puts the race.
+                        arc.lock().set_scrollback(1);
+                    }
+                },
+                between: &mut || {},
+            },
+            &mut error,
+        );
+        drop(out);
+        assert_eq!(error, None, "the pre-cut run stopped early with: {error:?}");
+        let got = read(&path);
+        assert_eq!(
+            got, "[fbterm: 2 lines not logged]\nh3\n",
+            "CUTCOUNT: the rows the cut took before the backfill locked must be named \
+             exactly, ahead of the rows still there: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The pane closed before the run ever locked the terminal: every row below the seam
+    /// the run was meant to write is gone with the pane. That is the whole recorded range
+    /// from the oldest line to the seam, so the file must say so — a run that never read
+    /// anything ends silent today, and a reader cannot tell "nothing to log" from "lost
+    /// everything" in a file with nothing but the live batches in it.
+    #[test]
+    fn a_pane_closed_before_the_backfill_starts_is_marked() {
+        let _guard = LOG_TEST_LOCK.lock();
+        let t = term(10, 3, 1000, b"c1\r\nc2\r\nc3\r\nc4\r\nc5\r\n");
+        let path = tmp("pre-drop.txt");
+        let weak = Arc::downgrade(&t);
+        let seam = seam_line(&t.lock());
+        assert_eq!(seam, 3, "the three fed history lines sit below the seam");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut out = BufWriter::new(file);
+        let mut error = None;
+        // The pane's last strong reference rides in the hook: dropping it before the
+        // first lock is the close landing in exactly this gap.
+        let mut strong = Some(t);
+        backfill(
+            &weak,
+            &mut out,
+            false,
+            &BackfillStart {
+                seam,
+                oldest: 0,
+                cols: 10,
+            },
+            1,
+            &mut BackfillHooks {
+                before: &mut move || drop(strong.take()),
+                between: &mut || {},
+            },
+            &mut error,
+        );
+        drop(out);
+        assert_eq!(
+            error, None,
+            "the pre-drop run stopped early with: {error:?}"
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "[fbterm: 3 lines not logged]\n",
+            "GAPGONE: the closed pane's whole below-seam range must enter the file as \
+             named rows: {got:?}"
         );
         std::fs::remove_file(&path).unwrap();
     }
