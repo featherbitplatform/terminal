@@ -95,9 +95,6 @@ fn file_name(path: &Path) -> String {
 /// The tab icon's tooltip: one line per pane of that tab that is logging, in the tab's own
 /// pane order (`logs` maps every logging pane to its file). `None` when the tab logs none.
 pub(crate) fn tab_log_lines(panes: &[Pane], logs: &HashMap<PaneId, PathBuf>) -> Option<String> {
-    if logs.is_empty() {
-        return None;
-    }
     let lines: Vec<String> = panes
         .iter()
         .filter_map(|pane| {
@@ -745,6 +742,39 @@ mod tests {
             "Stop logging output",
             "PALETTE: a logging pane gets the stop"
         );
+    }
+
+    /// The tab icon's tip: one line per logging pane, in the tab's own pane order, naming the
+    /// file alone rather than the folder it sits in. A tab whose panes log nothing gets no tip.
+    #[test]
+    fn the_log_tooltip_lists_each_logging_pane_in_order() {
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(
+            &p,
+            vec![
+                pane_with_title(&p, "first"),
+                pane_with_title(&p, "second"),
+                pane_with_title(&p, "third"),
+            ],
+        );
+        let dir = dir("tooltip-order");
+        // The first and the third pane log (the middle one does not), each in a folder of its
+        // own: the tip names the files, never the folders.
+        app.output_logs
+            .insert(ids[0], dir.join("a").join("out.txt"));
+        app.output_logs.insert(ids[2], dir.join("b.ansi"));
+        let panes = &app.windows[&wid].tabs[0].panes;
+        assert_eq!(
+            tab_log_lines(panes, &app.output_logs),
+            Some("Logging to out.txt\nLogging to b.ansi".to_string()),
+            "TOOLTIP ORDER: the tip must name each logging pane's file, in the tab's pane order"
+        );
+        // Nothing of this tab logs: no tip at all, not an empty one.
+        assert!(
+            tab_log_lines(panes, &HashMap::new()).is_none(),
+            "TOOLTIP EMPTY: a tab with no logging pane was given a tip"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

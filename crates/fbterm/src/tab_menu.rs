@@ -447,6 +447,39 @@ mod tests {
         );
     }
 
+    /// A log belongs to one pane, and the item acts on the tab's focused pane: when only
+    /// another pane of a split tab logs, the item still starts one, as the icon beside the
+    /// title shows that other pane's file.
+    #[test]
+    fn a_split_tab_offers_logging_when_only_another_pane_logs() {
+        let a = profile("a");
+        let (mut app, wid) = app_with_tabs(std::slice::from_ref(&a), std::slice::from_ref(&a));
+        let (first, second) = (Pane::for_profile(&a), Pane::for_profile(&a));
+        let (focused, other) = (first.id, second.id);
+        {
+            let w = app.windows.get_mut(&wid).unwrap();
+            w.tabs[0] = two_panes(first, second);
+            w.active = 0;
+            assert_eq!(
+                w.tabs[0].focused, focused,
+                "the split keeps the first pane focused"
+            );
+        }
+        // Only the pane that is not focused is writing a log.
+        app.output_logs
+            .insert(other, PathBuf::from("/tmp/other.txt"));
+        let _ = app.open_tab_menu(wid, 0, Point::ORIGIN);
+        assert_eq!(
+            app.context_menu.clone().unwrap().items,
+            vec![
+                (MenuItem::RenameTab, true),
+                (MenuItem::LogOutput, true),
+                (MenuItem::CloseTab, true)
+            ],
+            "SPLIT MENU: the tab's menu followed another pane's log and offered the stop"
+        );
+    }
+
     /// The menu acts on the tab it was opened on, even in the background: choosing the stop
     /// ends that tab's focused pane's log, not the active tab's.
     #[test]

@@ -433,10 +433,12 @@ impl App {
         Task::batch([search, focus])
     }
 
-    /// `FBTERM_DEMO_LOG=<path>` (debug aid): start logging the first window's active tab's
-    /// focused pane to that file about a second after startup (for screenshots). The Save
-    /// dialog is answered by this aid itself, so no dialog opens; while the first window is
-    /// still dialing it waits, retrying, and gives up rather than hang a screenshot.
+    /// `FBTERM_DEMO_LOG=<path>` (debug aid): start logging a window's active tab's focused pane
+    /// to that file about a second after startup (for screenshots): the first window with such a
+    /// pane, lowest window id first, so a window whose active tab is a page tab or still dialing
+    /// is passed over for the next one. The Save dialog is answered by this aid itself, so no
+    /// dialog opens; while no window has a pane ready it waits, retrying, and gives up rather
+    /// than hang a screenshot.
     pub(crate) fn open_debug_log(&mut self) -> Task<Message> {
         let Some(path) = debug_env("FBTERM_DEMO_LOG") else {
             return Task::none();

@@ -202,8 +202,9 @@ pub(crate) enum Message {
     },
     /// Debug aid: the rename field on the first window's active tab, with this text.
     DebugRename(String),
-    /// Debug aid: start logging the first window's active tab's focused pane to this file;
-    /// `left` is how many more times it may wait for a pane that is up.
+    /// Debug aid: start logging a window's active tab's focused pane to this file (the first
+    /// window with such a pane, lowest window id first); `left` is how many more times it may
+    /// wait for a pane that is up.
     DebugLog {
         path: PathBuf,
         left: u8,
