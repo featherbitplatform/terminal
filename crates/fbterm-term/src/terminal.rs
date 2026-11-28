@@ -254,6 +254,16 @@ pub struct Terminal {
 
 pub type SharedTerminal = Arc<Mutex<Terminal>>;
 
+/// Whether these bytes ask to enter or leave the alternate screen (DEC private mode 1049, the
+/// standard `CSI ? 1049 h` / `CSI ? 1049 l` encoding programs use). [`Terminal::feed`] uses it to
+/// keep its held-view raise off any feed that touches the other screen: its `scrolled_lines`
+/// before and after belong to two grids partway through, whichever way the feed ends up.
+fn switches_alternate_screen(bytes: &[u8]) -> bool {
+    bytes
+        .windows(b"\x1b[?1049h".len())
+        .any(|w| w == b"\x1b[?1049h" || w == b"\x1b[?1049l")
+}
+
 impl Terminal {
     pub fn new(size: GridSize, scrollback: usize) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
@@ -313,16 +323,19 @@ impl Terminal {
         // feed pushes into history must not move the rows in view. At the bottom of the scrollback
         // scrolling leaves the display offset alone, so raising it after the parse by exactly what
         // went into history holds the view still; the emulator bounds the raise by the scrollback
-        // limit, and the alternate screen - which has no scrollback to hold still against - is
-        // never pinned.
-        let pinned = self.hold_view
-            && !self.term.mode().contains(TermMode::ALT_SCREEN)
-            && self.term.grid().display_offset() == 0;
+        // limit, the alternate screen - which has no scrollback to hold still against - is never
+        // pinned, and a feed that switches to or from it raises nothing: its `scrolled_lines`
+        // before and after belong to two different grids, so their difference measures nothing.
+        let alt_before = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let to_alt = switches_alternate_screen(bytes);
+        let pinned =
+            self.hold_view && !alt_before && !to_alt && self.term.grid().display_offset() == 0;
         let scrolled = pinned.then(|| self.term.grid().scrolled_lines());
         self.parser.advance(&mut self.term, bytes);
         if let Some(before) = scrolled {
             let delta = self.term.grid().scrolled_lines() - before;
-            if delta > 0 {
+            let same_screen = alt_before == self.term.mode().contains(TermMode::ALT_SCREEN);
+            if delta > 0 && same_screen {
                 self.scroll(delta.min(i64::from(i32::MAX)) as i32);
             }
         }
@@ -1524,6 +1537,52 @@ mod tests {
             t.term().grid().display_offset(),
             0,
             "a hold on the alternate screen raises nothing"
+        );
+    }
+
+    /// A feed that crosses the alternate-screen boundary measures `scrolled_lines` on the grids
+    /// before and after the parse, which may be two different ones - and the alternate screen
+    /// keeps no history to raise against, so only the grid a feed starts on and ends on can
+    /// legitimately move the view, never a count borrowed from the screen it just swapped to
+    /// or back from (see [`Terminal::feed`]).
+    #[test]
+    fn a_feed_that_leaves_the_alternate_screen_raises_nothing() {
+        let mut t = Terminal::new(size(20, 5), 100);
+        fill(&mut t, 20);
+        t.set_hold_view(true);
+
+        // One feed enters the alternate screen - with output on it - and leaves it again: the
+        // counts before and after belong to two grids, and the jump between them must not lift
+        // the view the drag is holding.
+        t.feed(b"line 21\r\nline 22\r\n\x1b[?1049hx1\r\n\x1b[?1049l");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a feed that leaves the alternate screen raises the view by nothing: the scrollback it counts belongs to the other grid"
+        );
+
+        // Entering the alternate screen and staying there: the fresh screen has no history, and
+        // the held view gives back none of the difference between the two grids' counts.
+        t.feed(b"line 23\r\nline 24\r\n\x1b[?1049h");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a feed that enters the alternate screen raises the view by nothing"
+        );
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "leaving the alternate screen never lifts the view by the grid it restores"
+        );
+
+        // Back on the normal screen the hold works as usual: new lines go to history and the view
+        // gives the same number of lines back.
+        t.feed(b"line 25\r\nline 26\r\n");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            2,
+            "once the normal screen is back, a held feed raises exactly what went into history"
         );
     }
 }
