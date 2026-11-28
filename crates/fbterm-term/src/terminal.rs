@@ -263,6 +263,9 @@ pub struct Terminal {
     pending: Vec<u8>,
     /// This pane's running output log: `None` when it is not logging (see [`crate::log`]).
     pub(crate) log: Option<crate::log::Sink>,
+    /// A held selection pins the view: what a feed sends into history moves the rows in view by
+    /// scrolling them back instead of off the top (see [`Terminal::set_hold_view`]).
+    hold_view: bool,
     pub(crate) generation: u64,
     /// Calls of [`Terminal::drop_history_cache`] (tests: the read cache itself is not visible
     /// outside feathercritty).
@@ -310,6 +313,7 @@ impl Terminal {
             holding: false,
             pending: Vec::new(),
             log: None,
+            hold_view: false,
             generation: 0,
             #[cfg(test)]
             cache_drops: 0,
@@ -333,7 +337,27 @@ impl Terminal {
             }
             return;
         }
+        // With the view pinned under a held selection (see [`Terminal::set_hold_view`]), lines this
+        // feed pushes into history must not move the rows in view. At the bottom of the scrollback
+        // scrolling leaves the display offset alone, so raising it after the parse by exactly what
+        // went into history holds the view still; the emulator bounds the raise by the scrollback
+        // limit, the alternate screen - which has no scrollback to hold still against - is never
+        // pinned, and a feed that ends on the other screen than it started on raises nothing: its
+        // `scrolled_lines` before and after then belong to two different grids, so their
+        // difference measures nothing. A feed that dips into the alternate screen and comes back
+        // reads the same grid twice, so its raise stands. The log's slicing in
+        // [`Self::advance_and_log`] leaves the sum alone: the raise is taken once, after all slices.
+        let alt_before = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let pinned = self.hold_view && !alt_before && self.term.grid().display_offset() == 0;
+        let scrolled = pinned.then(|| self.term.grid().scrolled_lines());
         self.advance_and_log(bytes);
+        if let Some(before) = scrolled {
+            let delta = self.term.grid().scrolled_lines() - before;
+            let same_screen = alt_before == self.term.mode().contains(TermMode::ALT_SCREEN);
+            if delta > 0 && same_screen {
+                self.scroll(delta.min(i64::from(i32::MAX)) as i32);
+            }
+        }
     }
 
     /// Add one to the advance counter the tests read (a no-op outside test builds, where the
@@ -800,6 +824,21 @@ impl Terminal {
     pub fn scroll(&mut self, delta_lines: i32) {
         self.term.scroll_display(Scroll::Delta(delta_lines));
         self.generation += 1;
+    }
+
+    /// Keep the view still while new output arrives, for as long as the user holds a selection
+    /// over the pane's edge (see [`crate::widget::input`]). What a [`Terminal::feed`] sends into
+    /// history raises the display offset by the same amount, so the rows under the selection do
+    /// not move; the scrollback limit still bounds the view, and the alternate screen is never
+    /// pinned because it has no scrollback. Nothing this changes is drawn, so it does not bump
+    /// [`Terminal::generation`].
+    pub fn set_hold_view(&mut self, hold: bool) {
+        self.hold_view = hold;
+    }
+
+    /// Whether a held selection pins the view (see [`Terminal::set_hold_view`]).
+    pub fn hold_view(&self) -> bool {
+        self.hold_view
     }
 
     pub fn mode(&self) -> TermMode {
@@ -1570,5 +1609,123 @@ mod tests {
         let ev = t.take_events();
         assert!(ev.contains(&TermEvent::Title("hello".into())));
         assert!(ev.contains(&TermEvent::Bell));
+    }
+
+    /// The row the pane draws at viewport `row` (0 at the top), spaces trimmed: `Selection`
+    /// numbers lines from the top of the screen buffer with history above it, so a row in view is
+    /// `row - display_offset` (see `crate::widget::geometry::pixel_to_point`).
+    fn visible_row(t: &Terminal, row: usize) -> String {
+        let offset = t.term().grid().display_offset() as i32;
+        let cols = usize::from(t.size().cols);
+        Selection::on_line(row as i32 - offset, 0, cols - 1)
+            .text(t)
+            .trim_end()
+            .to_string()
+    }
+
+    /// What a held selection pins: while the drag holds, output goes into the scrollback and the
+    /// rows in view stay put - the view gives back exactly what history gained - and letting go
+    /// lets output show its newest line again (see [`Terminal::set_hold_view`]).
+    #[test]
+    fn a_held_selection_keeps_the_view_while_output_arrives() {
+        let mut t = Terminal::new(size(20, 5), 100);
+        fill(&mut t, 20);
+        t.set_hold_view(true);
+        let before: Vec<String> = (0..5).map(|r| visible_row(&t, r)).collect();
+        let held = t.history_len();
+
+        t.feed(b"line 21\r\nline 22\r\nline 23\r\nline 24\r\nline 25\r\n");
+
+        let after: Vec<String> = (0..5).map(|r| visible_row(&t, r)).collect();
+        assert_eq!(
+            after[..4],
+            before[..4],
+            "five lines of output moved no row in view"
+        );
+        // The one row that may differ is the bottom one: it is the cursor row, and new output
+        // lands on it while every row above stays exactly where it was.
+        assert_eq!(
+            after[4], "line 21",
+            "the new line lands on the cursor row at the bottom of the held view"
+        );
+        assert_eq!(
+            t.term().grid().display_offset(),
+            5,
+            "the view gave back exactly the five lines that went into history"
+        );
+        assert!(
+            t.history_len() >= held + 5,
+            "what the feed sent is kept, not dropped"
+        );
+
+        // Letting go: the view is no longer pinned, so a pane at the bottom follows new output.
+        t.set_hold_view(false);
+        t.scroll_to_bottom();
+        t.feed(b"line 26\r\n");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a released hold does not keep raising the view"
+        );
+        let rows: Vec<String> = (0..5).map(|r| visible_row(&t, r)).collect();
+        assert!(
+            rows.iter().any(|r| r == "line 26"),
+            "the new line reaches the pane once the hold is released: {rows:?}"
+        );
+
+        // The alternate screen has no scrollback to hold still against: it is never pinned.
+        t.feed(b"\x1b[?1049h");
+        t.set_hold_view(true);
+        t.feed(b"alt\r\n");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a hold on the alternate screen raises nothing"
+        );
+    }
+
+    /// A feed whose parse ends on the other screen than it started on raises nothing: only the
+    /// grid the hold is pinning may move the view through its own scrollback (see
+    /// [`Terminal::feed`]).
+    #[test]
+    fn a_feed_that_ends_on_the_other_screen_raises_nothing() {
+        let mut t = Terminal::new(size(20, 5), 100);
+        fill(&mut t, 20);
+        t.set_hold_view(true);
+
+        // Entering the alternate screen inside a held feed: the count after the switch is the
+        // fresh grid's, and the view gives back none of the jump between two grids' counts.
+        t.feed(b"line 21\r\nline 22\r\n\x1b[?1049h");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a feed that ends on the alternate screen raises the held view by nothing"
+        );
+        t.feed(b"alt a\r\nalt b\r\nalt c\r\nalt d\r\nalt e\r\nalt f\r\n");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "output on the alternate screen raises the held view by nothing either"
+        );
+
+        // Crossing back out inside one feed: the restored grid already holds its whole
+        // scrollback, and raising by that count would jump the view up out of place.
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a feed starting on the alternate screen raises nothing: it counts the grid it restores"
+        );
+
+        // A round trip through the alternate screen inside one feed reads the pinned grid twice
+        // (swap_alt restores that very grid), so the lines it fed on that grid raise the view by
+        // exactly their number - which is what the guard is for: it stops other grids' counts,
+        // not real output on the pinned one.
+        t.feed(b"line 23\r\nline 24\r\n\x1b[?1049hx1\r\n\x1b[?1049l");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            2,
+            "a feed that dips into the alternate screen and returns raises exactly the primary lines fed on it"
+        );
     }
 }

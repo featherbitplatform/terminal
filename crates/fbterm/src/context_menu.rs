@@ -1,5 +1,6 @@
-//! The terminal's right-click menu: `Copy` and `Paste` at the pointer; and, with the same
-//! layer, placement and keys, the tab menu (`tab_menu.rs`): `Copy password` and `Close tab`.
+//! The terminal's right-click menu: `Copy`, `Paste` and a close item at the pointer; and,
+//! with the same layer, placement and keys, the tab menu (`tab_menu.rs`): `Copy password`
+//! and `Close tab`.
 //!
 //! On macOS every right-click asks for this menu ([`TerminalOutput::ContextMenu`]) and keeps
 //! the selection; `Copy` is enabled when there is one and copies it as the copy chord does,
@@ -24,6 +25,7 @@ use iced::{
 use iced::{keyboard, mouse, window};
 
 use crate::app::{App, Message};
+use crate::keys::Action;
 use crate::layout::PaneId;
 use crate::reconnect::Revive;
 use crate::tabs::TabId;
@@ -43,8 +45,11 @@ pub(crate) enum MenuItem {
     LogOutput,
     /// The tab menu: end that log, shown instead of `LogOutput` while the pane is logging.
     StopLog,
-    /// The tab menu: what the tab's close button does.
+    /// What the tab's close button does: the tab menu's item, and the terminal's menu's when the
+    /// right-clicked pane is its tab's only one, because closing it closes the tab.
     CloseTab,
+    /// The terminal's menu: close the right-clicked pane, keeping the tab and its other panes.
+    ClosePane,
     /// The tab menu: dial the tab's dropped SSH panes again (and restart any exited local
     /// program beside them).
     Reconnect,
@@ -61,6 +66,16 @@ impl MenuItem {
         }
     }
 
+    /// The item that closes a pane of a tab with `panes` panes: `Close tab` when it is the only
+    /// one, because closing it closes the tab, `Close pane` while the tab has others.
+    fn close_for(panes: usize) -> Self {
+        if panes > 1 {
+            MenuItem::ClosePane
+        } else {
+            MenuItem::CloseTab
+        }
+    }
+
     pub(crate) fn title(self) -> &'static str {
         match self {
             MenuItem::Copy => "Copy",
@@ -70,6 +85,7 @@ impl MenuItem {
             MenuItem::LogOutput => "Log output to file\u{2026}",
             MenuItem::StopLog => crate::output_log::STOP_LABEL,
             MenuItem::CloseTab => "Close tab",
+            MenuItem::ClosePane => "Close pane",
             MenuItem::Reconnect => Revive::Reconnect.title(),
             MenuItem::Restart => Revive::Restart.title(),
         }
@@ -108,21 +124,37 @@ pub(crate) struct ContextMenu {
     /// The items in order, each with whether it can be chosen.
     pub items: Vec<(MenuItem, bool)>,
     pub selected: MenuItem,
-    /// The chord shown beside a tab-menu item: given by the opener, for the items whose
-    /// action the key would do on this very tab (the chords act on the active tab).
+    /// The chord shown beside an item: given by the opener, for the items whose action the key
+    /// would do on this very target (the tab menu's chords act on the active tab, the pane
+    /// menu's on the pane it focused).
     chords: Vec<(MenuItem, String)>,
 }
 
 impl ContextMenu {
-    /// The terminal's menu over `pane`: `Copy` (enabled with a selection, `can_copy`) and
-    /// `Paste`; the keyboard starts on `Copy` when it is enabled, else `Paste`.
-    pub fn for_pane(window: window::Id, pane: PaneId, at: Point, can_copy: bool) -> Self {
-        Self::build(
+    /// The terminal's menu over `pane`: `Copy` (enabled with a selection, `can_copy`), `Paste`,
+    /// then `close`, what the opener picked for that pane's tab ([`MenuItem::close_for`]);
+    /// `chords` are shown beside those items (see [`App::open_context_menu`] for which one).
+    /// The keyboard starts on `Copy` when it is enabled, else `Paste`.
+    pub fn for_pane(
+        window: window::Id,
+        pane: PaneId,
+        at: Point,
+        can_copy: bool,
+        close: MenuItem,
+        chords: Vec<(MenuItem, String)>,
+    ) -> Self {
+        let mut menu = Self::build(
             window,
             MenuTarget::Pane(pane),
             at,
-            vec![(MenuItem::Copy, can_copy), (MenuItem::Paste, true)],
-        )
+            vec![
+                (MenuItem::Copy, can_copy),
+                (MenuItem::Paste, true),
+                (close, true),
+            ],
+        );
+        menu.chords = chords;
+        menu
     }
 
     /// The tab menu for `tab`: `Reconnect` or `Restart` when a pane's session ended
@@ -279,6 +311,9 @@ impl App {
     /// it was already open), `Copy` enabled when `can_copy`, and focus the right-clicked pane, so the menu's Paste and the
     /// paste chord go to the same pane. Not while the palette, the find-in-all-tabs box or a
     /// dialog is up in that window: their backdrops let a right-click through to the terminal.
+    ///
+    /// The close item shows the close action's chord: the menu focused the pane, so the key
+    /// closes the same pane (and the tab with it when it was the tab's last pane).
     pub(crate) fn open_context_menu(
         &mut self,
         wid: window::Id,
@@ -289,7 +324,21 @@ impl App {
         if self.menu_covered(wid) {
             return Task::none();
         }
-        self.context_menu = Some(ContextMenu::for_pane(wid, pane, at, can_copy));
+        let panes = self
+            .windows
+            .get(&wid)
+            .map(|w| w.locate(pane).map_or(1, |(t, _)| w.tabs[t].panes.len()))
+            .unwrap_or(1);
+        let close = MenuItem::close_for(panes);
+        let chords = self
+            .bindings
+            .label(Action::CloseTab)
+            .into_iter()
+            .map(|label| (close, label))
+            .collect();
+        self.context_menu = Some(ContextMenu::for_pane(
+            wid, pane, at, can_copy, close, chords,
+        ));
         self.focus_pane(wid, pane)
     }
 
@@ -362,6 +411,9 @@ impl App {
             (MenuItem::Paste, MenuTarget::Pane(pane)) => iced::clipboard::read()
                 .map(move |text| Message::ContextMenu(wid, MenuMsg::Pasted(pane, text))),
             (MenuItem::Copy, MenuTarget::Pane(pane)) => self.menu_copy(wid, pane),
+            (MenuItem::CloseTab | MenuItem::ClosePane, MenuTarget::Pane(pane)) => {
+                self.close_pane_asking(wid, pane)
+            }
             (MenuItem::CloseTab, MenuTarget::Tab(tab)) => {
                 let index = self
                     .windows
@@ -706,10 +758,10 @@ mod tests {
     #[test]
     fn copy_needs_a_selection_and_paste_shows_the_paste_chord() {
         let (w, p) = (window::Id::unique(), PaneId::next());
-        let m = ContextMenu::for_pane(w, p, Point::ORIGIN, false);
+        let m = ContextMenu::for_pane(w, p, Point::ORIGIN, false, MenuItem::CloseTab, Vec::new());
         assert!(!m.enabled(MenuItem::Copy) && m.enabled(MenuItem::Paste));
         assert_eq!(m.selected, MenuItem::Paste);
-        let m = ContextMenu::for_pane(w, p, Point::ORIGIN, true);
+        let m = ContextMenu::for_pane(w, p, Point::ORIGIN, true, MenuItem::CloseTab, Vec::new());
         assert!(m.enabled(MenuItem::Copy) && m.enabled(MenuItem::Paste));
         assert_eq!(m.selected, MenuItem::Copy);
         assert_eq!(MenuItem::CopyPassword.title(), "Copy password");
@@ -751,6 +803,29 @@ mod tests {
         (app, wid, id)
     }
 
+    /// The menu the opener should build for a right-click over `pane` of `wid`: `Copy` as
+    /// `can_copy`, `Paste`, then the close item of the pane's tab with the chord of the close
+    /// action beside it, because opening the menu focused the pane and the key does the same.
+    fn expected_menu(
+        app: &App,
+        wid: window::Id,
+        pane: PaneId,
+        at: Point,
+        can_copy: bool,
+    ) -> ContextMenu {
+        let w = &app.windows[&wid];
+        let (t, _) = w.locate(pane).expect("the pane is in the window");
+        let panes = w.tabs[t].panes.len();
+        let close = MenuItem::close_for(panes);
+        let chords = app
+            .bindings
+            .label(Action::CloseTab)
+            .into_iter()
+            .map(|label| (close, label))
+            .collect();
+        ContextMenu::for_pane(wid, pane, at, can_copy, close, chords)
+    }
+
     fn right_click(app: &mut App, wid: window::Id, pane: PaneId) {
         let at = Point::new(120.0, 80.0);
         let _ = app.update(Message::Terminal(
@@ -763,7 +838,7 @@ mod tests {
         ));
         assert_eq!(
             app.context_menu,
-            Some(ContextMenu::for_pane(wid, pane, at, false))
+            Some(expected_menu(app, wid, pane, at, false))
         );
     }
 
@@ -861,7 +936,7 @@ mod tests {
         ));
         assert_eq!(
             app.context_menu,
-            Some(ContextMenu::for_pane(wid, pane, at, can_copy))
+            Some(expected_menu(app, wid, pane, at, can_copy))
         );
     }
 
@@ -895,6 +970,12 @@ mod tests {
         let (mut app, wid, pane) = app_with_pane();
         open_menu(&mut app, wid, pane, false);
         assert_eq!(app.context_menu.as_ref().unwrap().selected, MenuItem::Paste);
+        // `Up` wraps onto the close item, skipping the disabled Copy, and on again back to Paste.
+        let _ = app.update(Message::ContextMenu(wid, MenuMsg::Up));
+        assert_eq!(
+            app.context_menu.as_ref().unwrap().selected,
+            MenuItem::CloseTab
+        );
         let _ = app.update(Message::ContextMenu(wid, MenuMsg::Up));
         assert_eq!(app.context_menu.as_ref().unwrap().selected, MenuItem::Paste);
         let task = app.update(Message::ContextMenu(wid, MenuMsg::Choose(MenuItem::Copy)));
@@ -953,7 +1034,7 @@ mod tests {
         let _ = app.update(Message::Terminal(wid, b, menu));
         assert_eq!(
             app.context_menu,
-            Some(ContextMenu::for_pane(wid, b, at, false))
+            Some(expected_menu(&app, wid, b, at, false))
         );
     }
 
@@ -978,6 +1059,136 @@ mod tests {
         assert_eq!(app.context_menu, None);
     }
 
+    /// The pane menu closes what the right-click was over: `Close tab` when that pane is its
+    /// tab's only one, with the close chord beside it (the menu focused the pane, so the key
+    /// does the same thing).
+    #[test]
+    fn the_pane_menu_offers_close_tab_for_a_single_pane() {
+        let (mut app, wid, pane) = app_with_pane();
+        right_click(&mut app, wid, pane);
+        let menu = app.context_menu.clone().expect("the menu is open");
+        assert_eq!(
+            menu.items,
+            vec![
+                (MenuItem::Copy, false),
+                (MenuItem::Paste, true),
+                (MenuItem::CloseTab, true),
+            ],
+            "the pane menu of a single-pane tab"
+        );
+        let close = app.bindings.label(Action::CloseTab).unwrap();
+        assert_eq!(
+            menu.chord_label(MenuItem::CloseTab).as_deref(),
+            Some(close.as_str()),
+            "the pane menu shows the close chord"
+        );
+        assert_eq!(MenuItem::CloseTab.title(), "Close tab");
+    }
+
+    /// In a split the same menu closes one pane and keeps the tab's others.
+    #[test]
+    fn the_pane_menu_offers_close_pane_in_a_split() {
+        let (mut app, wid, _, b) = app_with_split();
+        right_click(&mut app, wid, b);
+        let menu = app.context_menu.clone().expect("the menu is open");
+        assert_eq!(
+            menu.items,
+            vec![
+                (MenuItem::Copy, false),
+                (MenuItem::Paste, true),
+                (MenuItem::ClosePane, true),
+            ],
+            "the pane menu of a split tab"
+        );
+        let close = app.bindings.label(Action::CloseTab).unwrap();
+        assert_eq!(
+            menu.chord_label(MenuItem::ClosePane).as_deref(),
+            Some(close.as_str()),
+            "the pane menu of a split tab shows the close chord"
+        );
+        assert_eq!(MenuItem::ClosePane.title(), "Close pane");
+    }
+
+    /// Choosing it closes the pane the menu was opened over, not whichever pane is focused when
+    /// the choice lands, and the tab with it when it was the tab's only pane.
+    #[test]
+    fn choosing_close_in_the_pane_menu_closes_that_pane() {
+        let (mut app, wid, a, b) = app_with_split();
+        right_click(&mut app, wid, b);
+        // The other pane takes focus while the menu is up: the item still closes what it was
+        // opened over.
+        let _ = app.focus_pane(wid, a);
+        assert_eq!(
+            app.windows[&wid].tabs[0].focused, a,
+            "another pane is focused when the choice lands"
+        );
+        let _ = app.update(Message::ContextMenu(
+            wid,
+            MenuMsg::Choose(MenuItem::ClosePane),
+        ));
+        let w = &app.windows[&wid];
+        assert!(w.tabs[0].pane(b).is_none(), "the right-clicked pane closes");
+        assert!(w.tabs[0].pane(a).is_some(), "the focused pane stays");
+        assert_eq!(w.tabs.len(), 1, "the tab keeps its other pane");
+        assert_eq!(w.tabs[0].focused, a, "the pane that stays keeps focus");
+        assert!(app.context_menu.is_none(), "a choice closes the menu");
+
+        // A tab's only pane: the same item closes the tab.
+        let (mut app, wid, pane) = app_with_pane();
+        right_click(&mut app, wid, pane);
+        let _ = app.update(Message::ContextMenu(
+            wid,
+            MenuMsg::Choose(MenuItem::CloseTab),
+        ));
+        assert!(
+            app.windows[&wid].tabs.is_empty(),
+            "the last pane closes the tab"
+        );
+    }
+
+    /// A transfer running on the clicked pane's connection: the menu asks about it first and
+    /// closes nothing until the user answers.
+    #[test]
+    fn closing_from_the_pane_menu_asks_about_running_transfers() {
+        use crate::file_panel::state::{ProfilePanel, TransferRow};
+        use crate::prompts::{Closing, Dialog};
+        use fbterm_session::ssh::transfer::TransferId;
+        use std::sync::Arc;
+
+        let (mut app, wid, _, b) = app_with_split();
+        // Its own profile, so closing it would leave that connection with no pane.
+        let profile = app.windows[&wid].tabs[0].pane(b).unwrap().profile;
+        let mut panel = ProfilePanel::new();
+        panel.transfers.push(TransferRow::upload(
+            TransferId::next(),
+            "app.log".into(),
+            Arc::new(|| {}),
+        ));
+        app.file_panels.by_profile.insert(profile, panel);
+        right_click(&mut app, wid, b);
+        let _ = app.update(Message::ContextMenu(
+            wid,
+            MenuMsg::Choose(MenuItem::ClosePane),
+        ));
+        let asked = match app.prompts.front(wid) {
+            Some(Dialog::Transfers {
+                count,
+                in_place,
+                then,
+            }) => Some((*count, *in_place, *then)),
+            _ => None,
+        };
+        assert_eq!(
+            asked,
+            Some((1, false, Closing::Pane(b))),
+            "the transfers question opens first, about the clicked pane"
+        );
+        let w = &app.windows[&wid];
+        assert_eq!(w.tabs[0].panes.len(), 2, "no pane closes first");
+        assert_eq!(w.tabs.len(), 1, "no tab closes first");
+        assert!(app.context_menu.is_none(), "a choice closes the menu");
+    }
+
     /// What the menu's full-window layer does with `event` with the pointer at `at`:
     /// the messages it publishes and whether it keeps the event from the layers beneath.
     fn layer_takes(event: iced::Event, at: Point) -> (Vec<Message>, bool) {
@@ -992,7 +1203,14 @@ mod tests {
         ));
         let size = Size::new(800.0, 600.0);
         let wid = window::Id::unique();
-        let menu = ContextMenu::for_pane(wid, PaneId::next(), Point::new(100.0, 100.0), false);
+        let menu = ContextMenu::for_pane(
+            wid,
+            PaneId::next(),
+            Point::new(100.0, 100.0),
+            false,
+            MenuItem::close_for(2),
+            Vec::new(),
+        );
         let mut element = view(t, wid, &menu, Some(size));
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(

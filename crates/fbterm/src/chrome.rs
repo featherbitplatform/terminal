@@ -6,7 +6,8 @@
 //! double click zooms it. While the pointer is over a tab or a button of the bar, the window
 //! is not movable by the system ([`Chrome::system_may_drag`], [`set_system_drag`]), so dragging
 //! a tab drags only the tab. From macOS 26 the system rounds a window's corners more when it
-//! holds a toolbar, so every titled window gets an empty one ([`system_corners`]).
+//! holds a toolbar, so every titled window gets an empty one ([`system_corners`]), which is
+//! hidden while the window is in native fullscreen ([`set_corner_toolbar_shown`]).
 //!
 //! Windows and Linux draw their own: the window has no OS decorations, the tab bar (or the
 //! editor's header) is the title bar and holds drawn minimize, maximize and close controls
@@ -1473,9 +1474,56 @@ fn attach_corner_toolbar(window: &dyn window::Window) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let toolbar = NSToolbar::initWithIdentifier(mtm.alloc(), ns_string!("fbterm.corners"));
+    let toolbar = NSToolbar::initWithIdentifier(mtm.alloc(), ns_string!(CORNER_TOOLBAR_ID));
     ns_window.setToolbar(Some(&toolbar));
     ns_window.setToolbarStyle(NSWindowToolbarStyle::Expanded);
+}
+
+/// The identifier the toolbar of [`system_corners`] carries, so [`set_corner_toolbar_shown`]
+/// changes that one and leaves another window's toolbar alone.
+#[cfg(target_os = "macos")]
+const CORNER_TOOLBAR_ID: &str = "fbterm.corners";
+
+/// Show (`shown`) or hide window `id`'s toolbar of [`system_corners`]. macOS 26 and later round
+/// a window's corners more when it holds a toolbar, which is why every titled window has that
+/// empty one; in native fullscreen AppKit moves the title bar and the window's toolbars into a
+/// strip of its own at the top of the screen, and an ordinary toolbar stays visible in it, so
+/// the corner toolbar would lie across the window's top as a grey band for the whole time it is
+/// fullscreen. The corners do not matter there, so it goes while the window is fullscreen and
+/// comes back when it leaves
+/// (see `docs/superpowers/specs/2026-11-28-fullscreen-toolbar-band-design.md`). Nothing
+/// elsewhere.
+pub fn set_corner_toolbar_shown<T: Send + 'static>(id: window::Id, shown: bool) -> iced::Task<T> {
+    #[cfg(target_os = "macos")]
+    {
+        window::run(id, move |w| set_corner_toolbar(w, shown)).discard()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (id, shown);
+        iced::Task::none()
+    }
+}
+
+/// Show (`shown`) or hide `window`'s toolbar when it is the one [`system_corners`] gave it; a
+/// window with another toolbar, or none, is left alone.
+#[cfg(target_os = "macos")]
+fn set_corner_toolbar(window: &dyn window::Window, shown: bool) {
+    use objc2_foundation::ns_string;
+
+    let Some(ns_window) = ns_window(window) else {
+        return;
+    };
+    let Some(toolbar) = ns_window.toolbar() else {
+        return;
+    };
+    let ours = toolbar
+        .identifier()
+        .isEqualToString(ns_string!(CORNER_TOOLBAR_ID));
+    if !ours {
+        return;
+    }
+    toolbar.setVisible(shown);
 }
 
 /// Let the system move window `id` from a press in its bar (`movable`), or not: on macOS the

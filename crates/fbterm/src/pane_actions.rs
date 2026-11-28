@@ -131,11 +131,16 @@ impl App {
         else {
             return Task::none();
         };
-        // Running transfers it would end are asked about first.
-        if self.ask_before_closing(wid, &[focused], crate::prompts::Closing::Pane(focused)) {
+        self.close_pane_asking(wid, focused)
+    }
+
+    /// Close `pane` of `wid`: running transfers it would end are asked about first, then it
+    /// closes the way the close action does, the last pane of a tab closing the tab.
+    pub(crate) fn close_pane_asking(&mut self, wid: window::Id, pane: PaneId) -> Task<Message> {
+        if self.ask_before_closing(wid, &[pane], crate::prompts::Closing::Pane(pane)) {
             return Task::none();
         }
-        self.close_pane(wid, focused)
+        self.close_pane(wid, pane)
     }
 
     /// Close `pane` of `wid`; the last pane of a tab closes the tab.

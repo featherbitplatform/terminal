@@ -14,7 +14,7 @@ On macOS the shortcuts use `Cmd`, and `Option` only for moving between panes; ne
 
 ## Copy and paste
 
-Select text by dragging with the mouse (double-click selects a word, triple-click a line, `Shift`+click extends the selection).
+Select text by dragging with the mouse (double-click selects a word, triple-click a line, `Shift`+click extends the selection). Dragging past the top or bottom edge of the pane keeps the selection growing while the history scrolls under it, so you can select more than one screen of output; letting go stops the scrolling and leaves the view where you dragged it.
 
 | Action | macOS | Linux and Windows |
 | --- | --- | --- |
@@ -26,6 +26,8 @@ On Linux and Windows `Ctrl+C` is not copy: it goes to the program as usual (it i
 **Right-click** on macOS: it opens a small menu at the pointer with **Copy** and **Paste** and focuses the pane you clicked. **Copy** is enabled when something is selected and copies it exactly like `Cmd+C`, leaving it selected; **Paste** pastes into that pane exactly like `Cmd+V`.
 
 **Right-click** on Linux and Windows: on a selection it copies it to the clipboard and clears the selection. With nothing selected it focuses the pane you clicked and opens the same menu with **Copy** disabled (nothing is selected) and **Paste**, which pastes exactly like `Ctrl+Shift+V`.
+
+The menu ends with **Close pane** when the pane you clicked is one of several in its tab and **Close tab** when it is the tab's only one: it closes the pane you clicked, the same one `Cmd+W` (`Ctrl+Shift+W`) closes after that click, and asks first only when it would end a running transfer.
 
 On every system another right-click while the menu is open does the same at the new point. `Up` and `Down` move in the menu, `Enter` chooses, and `Escape`, a click outside it, switching to another window or resizing the window close it. When the program in the pane uses the mouse itself (an editor or a system monitor with mouse support), a plain right-click goes to the program; hold `Shift` while right-clicking to copy or open the menu instead. Only your own right-click does any of this; nothing a program prints can open the menu or touch the clipboard.
 
