@@ -1,5 +1,6 @@
 //! Wrapper around the `feathercritty` emulator grid.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use fbterm_config::Rgb;
@@ -213,6 +214,24 @@ fn dims(size: GridSize) -> Dims {
     }
 }
 
+/// Where a log slice next empties the scrollback, and how many bytes that takes: `ESC[3J`
+/// (`clear`'s third byte-pair, the purge) or `ESC c` (a reset, which purges the same history on
+/// top of everything else), or `None` when the slice holds neither. A purge split across the
+/// slice's start is already being parsed - the parser is a byte-stream state machine, so
+/// continuing it mid-sequence is safe, and the hook ran before its bytes advanced - and one split
+/// across the slice's end is found whole by the next slice.
+fn history_clear_at(window: &[u8]) -> Option<(usize, usize)> {
+    (0..window.len()).find_map(|p| {
+        if window[p..].starts_with(b"\x1b[3J") {
+            Some((p, 4))
+        } else if window[p..].starts_with(b"\x1bc") {
+            Some((p, 2))
+        } else {
+            None
+        }
+    })
+}
+
 /// Ids handed to [`crate::images`] for decoded-image accounting, one per terminal ever made.
 static NEXT_IMAGE_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -242,11 +261,20 @@ pub struct Terminal {
     /// Bytes fed while `holding`, in order; parsed by the first [`Terminal::resize`] or
     /// [`Terminal::sized`] after its new size and cell pixels are applied.
     pending: Vec<u8>,
+    /// This pane's running output log: `None` when it is not logging (see [`crate::log`]).
+    pub(crate) log: Option<crate::log::Sink>,
+    /// A held selection pins the view: what a feed sends into history moves the rows in view by
+    /// scrolling them back instead of off the top (see [`Terminal::set_hold_view`]).
+    hold_view: bool,
     pub(crate) generation: u64,
     /// Calls of [`Terminal::drop_history_cache`] (tests: the read cache itself is not visible
     /// outside feathercritty).
     #[cfg(test)]
     pub(crate) cache_drops: usize,
+    /// Times the parser advanced over this terminal, counting both arms of
+    /// [`Self::advance_and_log`] (test: proves a feed with no log parses in one advance).
+    #[cfg(test)]
+    pub(crate) advances: usize,
 }
 
 pub type SharedTerminal = Arc<Mutex<Terminal>>;
@@ -284,9 +312,13 @@ impl Terminal {
             scrollback_images: false,
             holding: false,
             pending: Vec::new(),
+            log: None,
+            hold_view: false,
             generation: 0,
             #[cfg(test)]
             cache_drops: 0,
+            #[cfg(test)]
+            advances: 0,
         }
     }
 
@@ -305,7 +337,90 @@ impl Terminal {
             }
             return;
         }
-        self.parser.advance(&mut self.term, bytes);
+        // With the view pinned under a held selection (see [`Terminal::set_hold_view`]), lines this
+        // feed pushes into history must not move the rows in view. At the bottom of the scrollback
+        // scrolling leaves the display offset alone, so raising it after the parse by exactly what
+        // went into history holds the view still; the emulator bounds the raise by the scrollback
+        // limit, the alternate screen - which has no scrollback to hold still against - is never
+        // pinned, and a feed that ends on the other screen than it started on raises nothing: its
+        // `scrolled_lines` before and after then belong to two different grids, so their
+        // difference measures nothing. A feed that dips into the alternate screen and comes back
+        // reads the same grid twice, so its raise stands. The log's slicing in
+        // [`Self::advance_and_log`] leaves the sum alone: the raise is taken once, after all slices.
+        let alt_before = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let pinned = self.hold_view && !alt_before && self.term.grid().display_offset() == 0;
+        let scrolled = pinned.then(|| self.term.grid().scrolled_lines());
+        self.advance_and_log(bytes);
+        if let Some(before) = scrolled {
+            let delta = self.term.grid().scrolled_lines() - before;
+            let same_screen = alt_before == self.term.mode().contains(TermMode::ALT_SCREEN);
+            if delta > 0 && same_screen {
+                self.scroll(delta.min(i64::from(i32::MAX)) as i32);
+            }
+        }
+    }
+
+    /// Add one to the advance counter the tests read (a no-op outside test builds, where the
+    /// compiler removes the call entirely). [`Self::advance_and_log`] calls it at each of its
+    /// two `parser.advance` sites.
+    #[cfg(test)]
+    fn count_advance(&mut self) {
+        self.advances += 1;
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn count_advance(&mut self) {}
+
+    /// Advance the parser over `bytes`, logging the rows each slice moves into history.
+    ///
+    /// With a log installed the bytes are parsed in slices a screen of scrollback wide, running
+    /// the log hook after every slice: one `advance` over a burst bigger than the scrollback
+    /// would evict the oldest rows while they were still unseen by the hook, and a live log may
+    /// not lose them. A slice is at most one scrollback-worth of new rows, so the newest
+    /// `scrollback_lines` rows are always in history when the hook runs and none enters
+    /// history unseen. A slice also ends just before each `ESC[3J` it contains, so the hook
+    /// sees the rows an `ESC[2J` scrolled in before the purge wipes them. Without a log the
+    /// single-advance fast path stays, and either way one feed is exactly one generation bump.
+    fn advance_and_log(&mut self, bytes: &[u8]) {
+        if self.log.is_none() {
+            self.count_advance();
+            self.parser.advance(&mut self.term, bytes);
+        } else {
+            // The bound is in rows of scrollback: a slice moves at most one scrollback-worth of
+            // new rows. Its floor of one row is as small as a bound can get, and a pane with
+            // less scrollback than screen height has passed it already: a single byte there can
+            // scroll a whole screen - more rows than the scrollback keeps - and the evicted
+            // oldest enter the file under a not-logged marker. No byte bound helps a scrollback
+            // shorter than a screen. The same marking covers a synchronized update (`CSI ? 2026
+            // h` through `l`): the parser defers the block's actions and applies them together,
+            // so a burst or a clear packed into one block can move more than one slice's worth
+            // of rows before any hook runs — those rows enter history unseen of the hook and the
+            // marker names them, exactly as an oversized scroll does.
+            let slice_len = (self.scrollback_limit() / self.term.grid().screen_lines()).max(1);
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                let window = &rest[..rest.len().min(slice_len)];
+                // A purge must not wipe rows the hook has not written yet: end the slice just
+                // short of it so they are logged first. `ESC[3J` (`clear`'s third byte-pair) and
+                // `ESC c` (a reset) both empty the scrollback, and each leaves `scrolled_lines`
+                // where it stands (only a scroll moves that counter, `Grid::reset` keeps it), so
+                // the watermark still counts the rows that come after the purge. A reset wipes
+                // the shown rows too; those never entered history, so they stay out of the log,
+                // marker-free, as the design accepts.
+                let take = match history_clear_at(window) {
+                    // The purge opens this slice: advance it alone, hook after.
+                    Some((0, len)) => len,
+                    // End the slice just short of the purge; the next one opens on it.
+                    Some((p, _)) => p,
+                    None => window.len(),
+                };
+                self.count_advance();
+                self.parser.advance(&mut self.term, &window[..take]);
+                crate::log::log_new_rows(self);
+                rest = &rest[take..];
+            }
+        }
         self.generation += 1;
     }
 
@@ -356,10 +471,10 @@ impl Terminal {
         if bytes.is_empty() {
             return false;
         }
-        // One slice, in the order it arrived: the parser is a byte-stream state machine, so this
-        // parses exactly as the individual feeds would have.
-        self.parser.advance(&mut self.term, &bytes);
-        self.generation += 1;
+        // One call, in the order it arrived: the parser is a byte-stream state machine, so this
+        // parses exactly as the individual feeds would have — and logging, if any, slices it
+        // the same way the live feeds would have.
+        self.advance_and_log(&bytes);
         true
     }
 
@@ -423,6 +538,11 @@ impl Terminal {
     /// dropped. Like [`Terminal::set_kitty_keyboard`], the title the emulator re-announces is
     /// discarded.
     pub fn set_scrollback(&mut self, lines: usize) -> usize {
+        // With no scrollback the normal screen keeps nothing a log could catch, so the log ends
+        // here (flushing the screen) rather than watching rows vanish unlogged.
+        if lines == 0 {
+            crate::log::stop(self);
+        }
         let before = self.history_len();
         self.config.scrolling_history = lines;
         let seen = self.shared.lock().events.len();
@@ -430,6 +550,26 @@ impl Terminal {
         self.drop_reannounced_title(seen);
         self.generation += 1;
         before.saturating_sub(self.history_len())
+    }
+
+    /// The scrollback limit the `scrollback_lines` setting chose for the normal screen. Zero
+    /// means no history at all, and an output log then has nothing to write from.
+    pub fn scrollback_limit(&self) -> usize {
+        self.config.scrolling_history
+    }
+
+    /// The file this pane's output log is writing to, or `None` when it is not logging.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log.as_ref().map(|sink| sink.path.as_path())
+    }
+
+    /// End this pane's output log: write the rows that newly entered history and the screen
+    /// rows down to the cursor, tell the writer to close the file, and drop the sink (see
+    /// [`crate::log::stop`]). Returns whether this pane was logging when the call arrived;
+    /// [`Terminal::drop`] calls the same path, so a pane closed while logging still leaves a
+    /// complete file.
+    pub fn stop_log(&mut self) -> bool {
+        crate::log::stop(self)
     }
 
     /// Compress history lines older than the `keep` newest (`None`: compress nothing, and
@@ -619,8 +759,40 @@ impl Terminal {
     pub fn resize(&mut self, size: GridSize) {
         self.shared.lock().size = size;
         let (cell_w, cell_h) = size.physical_cell();
+        let (cols_before, rows_before) = {
+            let g = self.term.grid();
+            (g.columns(), g.screen_lines())
+        };
+        let new_cols = usize::from(size.cols.max(1));
+        let new_rows = usize::from(size.rows.max(1));
+        // A log is the only reason to split the resize in two. When rows and columns change at
+        // once, one resize at the new width reflows the very rows the height change is pushing
+        // into history while none of them has been logged yet: they land below the new seam and
+        // are lost silently. At the old width they enter history, get logged as they arrive, and
+        // only then does the width change reflow what remains, with the cut moving the
+        // watermark to the new seam. Without a sink the single resize stands exactly as always.
+        let both_dims = self.log.is_some() && new_cols != cols_before && new_rows != rows_before;
+        if both_dims {
+            self.term.resize(Dims {
+                cols: cols_before,
+                rows: new_rows,
+            });
+            crate::log::log_new_rows(self);
+        }
         self.term.resize(dims(size));
         self.term.set_cell_pixel_size(cell_w, cell_h);
+        // A width change reflows the grid, and with it the stable lines the log tracks: cut the
+        // live batch at the seam so the reflowed rows are never double-counted (see
+        // [`crate::log::resize_cut`]). A height change scrolls rows out of the viewport into
+        // history (or back out of it) with no bytes to trigger the hook, so log those arrivals
+        // too; only a size that changes nothing leaves the log untouched.
+        if self.log.is_some() {
+            if self.term.grid().columns() != cols_before {
+                crate::log::resize_cut(self);
+            } else {
+                crate::log::log_new_rows(self);
+            }
+        }
         self.generation += 1;
         self.sized();
     }
@@ -654,6 +826,21 @@ impl Terminal {
         self.generation += 1;
     }
 
+    /// Keep the view still while new output arrives, for as long as the user holds a selection
+    /// over the pane's edge (see [`crate::widget::input`]). What a [`Terminal::feed`] sends into
+    /// history raises the display offset by the same amount, so the rows under the selection do
+    /// not move; the scrollback limit still bounds the view, and the alternate screen is never
+    /// pinned because it has no scrollback. Nothing this changes is drawn, so it does not bump
+    /// [`Terminal::generation`].
+    pub fn set_hold_view(&mut self, hold: bool) {
+        self.hold_view = hold;
+    }
+
+    /// Whether a held selection pins the view (see [`Terminal::set_hold_view`]).
+    pub fn hold_view(&self) -> bool {
+        self.hold_view
+    }
+
     pub fn mode(&self) -> TermMode {
         *self.term.mode()
     }
@@ -673,6 +860,11 @@ impl Drop for Terminal {
     /// tab dropping is what ends the terminal → hooks → store chain).
     fn drop(&mut self) {
         crate::images::store().drop_owner(self.image_owner);
+        // A pane closed while logging must not leave a half-written file: stopping here flushes
+        // the screen and seals the last batch (see [`crate::log::stop`]). Sends never block, so
+        // this is safe even when the terminal's last reference drops on the log writer thread
+        // itself, mid-backfill.
+        self.stop_log();
     }
 }
 
@@ -1417,5 +1609,123 @@ mod tests {
         let ev = t.take_events();
         assert!(ev.contains(&TermEvent::Title("hello".into())));
         assert!(ev.contains(&TermEvent::Bell));
+    }
+
+    /// The row the pane draws at viewport `row` (0 at the top), spaces trimmed: `Selection`
+    /// numbers lines from the top of the screen buffer with history above it, so a row in view is
+    /// `row - display_offset` (see `crate::widget::geometry::pixel_to_point`).
+    fn visible_row(t: &Terminal, row: usize) -> String {
+        let offset = t.term().grid().display_offset() as i32;
+        let cols = usize::from(t.size().cols);
+        Selection::on_line(row as i32 - offset, 0, cols - 1)
+            .text(t)
+            .trim_end()
+            .to_string()
+    }
+
+    /// What a held selection pins: while the drag holds, output goes into the scrollback and the
+    /// rows in view stay put - the view gives back exactly what history gained - and letting go
+    /// lets output show its newest line again (see [`Terminal::set_hold_view`]).
+    #[test]
+    fn a_held_selection_keeps_the_view_while_output_arrives() {
+        let mut t = Terminal::new(size(20, 5), 100);
+        fill(&mut t, 20);
+        t.set_hold_view(true);
+        let before: Vec<String> = (0..5).map(|r| visible_row(&t, r)).collect();
+        let held = t.history_len();
+
+        t.feed(b"line 21\r\nline 22\r\nline 23\r\nline 24\r\nline 25\r\n");
+
+        let after: Vec<String> = (0..5).map(|r| visible_row(&t, r)).collect();
+        assert_eq!(
+            after[..4],
+            before[..4],
+            "five lines of output moved no row in view"
+        );
+        // The one row that may differ is the bottom one: it is the cursor row, and new output
+        // lands on it while every row above stays exactly where it was.
+        assert_eq!(
+            after[4], "line 21",
+            "the new line lands on the cursor row at the bottom of the held view"
+        );
+        assert_eq!(
+            t.term().grid().display_offset(),
+            5,
+            "the view gave back exactly the five lines that went into history"
+        );
+        assert!(
+            t.history_len() >= held + 5,
+            "what the feed sent is kept, not dropped"
+        );
+
+        // Letting go: the view is no longer pinned, so a pane at the bottom follows new output.
+        t.set_hold_view(false);
+        t.scroll_to_bottom();
+        t.feed(b"line 26\r\n");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a released hold does not keep raising the view"
+        );
+        let rows: Vec<String> = (0..5).map(|r| visible_row(&t, r)).collect();
+        assert!(
+            rows.iter().any(|r| r == "line 26"),
+            "the new line reaches the pane once the hold is released: {rows:?}"
+        );
+
+        // The alternate screen has no scrollback to hold still against: it is never pinned.
+        t.feed(b"\x1b[?1049h");
+        t.set_hold_view(true);
+        t.feed(b"alt\r\n");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a hold on the alternate screen raises nothing"
+        );
+    }
+
+    /// A feed whose parse ends on the other screen than it started on raises nothing: only the
+    /// grid the hold is pinning may move the view through its own scrollback (see
+    /// [`Terminal::feed`]).
+    #[test]
+    fn a_feed_that_ends_on_the_other_screen_raises_nothing() {
+        let mut t = Terminal::new(size(20, 5), 100);
+        fill(&mut t, 20);
+        t.set_hold_view(true);
+
+        // Entering the alternate screen inside a held feed: the count after the switch is the
+        // fresh grid's, and the view gives back none of the jump between two grids' counts.
+        t.feed(b"line 21\r\nline 22\r\n\x1b[?1049h");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a feed that ends on the alternate screen raises the held view by nothing"
+        );
+        t.feed(b"alt a\r\nalt b\r\nalt c\r\nalt d\r\nalt e\r\nalt f\r\n");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "output on the alternate screen raises the held view by nothing either"
+        );
+
+        // Crossing back out inside one feed: the restored grid already holds its whole
+        // scrollback, and raising by that count would jump the view up out of place.
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            0,
+            "a feed starting on the alternate screen raises nothing: it counts the grid it restores"
+        );
+
+        // A round trip through the alternate screen inside one feed reads the pinned grid twice
+        // (swap_alt restores that very grid), so the lines it fed on that grid raise the view by
+        // exactly their number - which is what the guard is for: it stops other grids' counts,
+        // not real output on the pinned one.
+        t.feed(b"line 23\r\nline 24\r\n\x1b[?1049hx1\r\n\x1b[?1049l");
+        assert_eq!(
+            t.term().grid().display_offset(),
+            2,
+            "a feed that dips into the alternate screen and returns raises exactly the primary lines fed on it"
+        );
     }
 }

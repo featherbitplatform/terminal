@@ -3,6 +3,9 @@
 //! tooltip a row shows when its title is cut off, the group headers the rows fold under
 //! (`tab_groups.rs`), and switching sides.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use fbterm_config::keys::{Action, Bindings};
 use fbterm_config::{SettingChange, TabBar};
 use iced::advanced::layout::{self, Layout};
@@ -15,13 +18,15 @@ use iced::{
 };
 
 use crate::app::{App, Message, TabBarMsg};
+use crate::layout::PaneId;
+use crate::output_log::tab_log_lines;
 use crate::tab_drag::{Axis, DragState, Strip, drag_event};
 use crate::tab_groups::{Group, Section};
 use crate::tab_look::{Surroundings, look};
 use crate::tabs::{Tab, TabId};
 use crate::theme::{Tokens, UI_FONT};
 use crate::tooltip::{tip, tooltip_text};
-use crate::ui::{ICON_DOWN, ICON_RIGHT, ICON_X, icon};
+use crate::ui::{ICON_DOWN, ICON_LOG, ICON_RIGHT, ICON_X, icon};
 use crate::window::{MIN_TERMINAL_WIDTH, dot, page_icon, snap_rect, state_color};
 use crate::windows::Carry;
 
@@ -144,11 +149,13 @@ const PART_SPACING: f32 = 8.0;
 
 /// The room a row's label gets in a sidebar `sidebar_width` wide, from the parts `row_view`
 /// lays out beside it: the list's and the row's paddings, the stripe (3), the state dot (7) or
-/// a page tab's icon (14), the trouble dot (7) when `trouble`, the close button (12 plus 3 of
-/// padding each side) and the spacing between them. Never below 0.
-pub(crate) fn label_width(sidebar_width: f32, page: bool, trouble: bool) -> f32 {
+/// a page tab's icon (14), the trouble dot (7) when `trouble`, a logging tab's file icon (12)
+/// with the gap beside it when `logging`, the close button (12 plus 3 of padding each side)
+/// and the spacing between them. Never below 0.
+pub(crate) fn label_width(sidebar_width: f32, page: bool, trouble: bool, logging: bool) -> f32 {
     let lead = if page { 14.0 } else { 7.0 };
     let trouble = if trouble { 7.0 + PART_SPACING } else { 0.0 };
+    let icon_w = if logging { 12.0 + PART_SPACING } else { 0.0 };
     let close = 12.0 + 2.0 * 3.0;
     (sidebar_width
         - 2.0 * LIST_PADDING
@@ -158,6 +165,7 @@ pub(crate) fn label_width(sidebar_width: f32, page: bool, trouble: bool) -> f32 
         - lead
         - PART_SPACING
         - trouble
+        - icon_w
         - close
         - PART_SPACING)
         .max(0.0)
@@ -227,9 +235,14 @@ pub(crate) fn row_tip(
     title: &str,
     page: bool,
     trouble: bool,
+    logging: bool,
 ) -> Option<String> {
-    (tips && clipped(text_width(title), label_width(sidebar_width, page, trouble)))
-        .then(|| title.to_owned())
+    (tips
+        && clipped(
+            text_width(title),
+            label_width(sidebar_width, page, trouble, logging),
+        ))
+    .then(|| title.to_owned())
 }
 
 /// The list's scrollable id in window `window`.
@@ -259,6 +272,9 @@ pub(crate) struct Sidebar<'b> {
     pub tips: bool,
     /// What the list shows, in order (see [`items`]).
     pub items: &'b [Item],
+    /// Panes whose output is being logged, with the file each writes (see
+    /// [`crate::output_log`]): a row whose tab holds one carries the file icon.
+    pub logs: &'b HashMap<PaneId, (PathBuf, u64)>,
     /// The group of the tile being carried, if one is: where it may become a tab.
     pub tile_group: Option<&'b Group>,
     /// The rename under way in this window, if any: its row shows the field.
@@ -416,6 +432,7 @@ fn row_view<'a>(s: &Sidebar<'_>, tab: &'a Tab, index: usize, active: bool) -> El
             ..container::Style::default()
         });
     let renaming = s.renaming.filter(|r| r.tab == tab.id);
+    let logging = tab.panes.iter().any(|pane| s.logs.contains_key(&pane.id));
     let close = button(icon(ICON_X, 12.0, idle.icon))
         .on_press(Message::TabBar(window, TabBarMsg::Close(index)))
         .padding(3)
@@ -458,6 +475,7 @@ fn row_view<'a>(s: &Sidebar<'_>, tab: &'a Tab, index: usize, active: bool) -> El
                 tab.shown_title(),
                 tab.page.is_some(),
                 tab.trouble(),
+                logging,
             ) {
                 Some(title) => tip(t, label_cell, title, false),
                 None => label_cell.into(),
@@ -472,6 +490,15 @@ fn row_view<'a>(s: &Sidebar<'_>, tab: &'a Tab, index: usize, active: bool) -> El
     };
     if tab.trouble() {
         inner = inner.push(dot(t.warning));
+    }
+    // A pane of this tab is writing its log to a file: the file icon, with a tip naming
+    // the files where row tips show.
+    if logging {
+        let cell = icon(ICON_LOG, 12.0, t.text_muted);
+        inner = match tab_log_lines(&tab.panes, s.logs) {
+            Some(lines) if s.tips => inner.push(tip(t, cell, lines, false)),
+            _ => inner.push(cell),
+        };
     }
     let inner = inner
         .push(label_cell)
@@ -930,9 +957,9 @@ mod tests {
     use iced::{Pixels, Size, window};
 
     use super::{
-        Item, LIST_PADDING, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, ROW_HEIGHT, SIDEBAR_WIDTH,
-        clamp_sidebar_width, clipped, gap_marker_y, item_tops, items, label_width, measure, reveal,
-        row_tip, sidebar_width, text_width,
+        Item, LIST_PADDING, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PART_SPACING, ROW_HEIGHT,
+        SIDEBAR_WIDTH, clamp_sidebar_width, clipped, gap_marker_y, item_tops, items, label_width,
+        measure, reveal, row_tip, sidebar_width, text_width,
     };
     use crate::app::{App, Message, TabBarMsg};
     use crate::restore_tests::{paths_with, profile};
@@ -1013,21 +1040,51 @@ mod tests {
         assert_eq!(saved.windows[0].sidebar_width, Some(300.0));
     }
 
+    /// A tab with a logging pane carries the file icon beside its state dot, so the row's
+    /// label loses exactly the icon's width and the gap beside it.
+    #[test]
+    fn a_logging_tab_leaves_room_for_its_icon() {
+        let plain = label_width(220.0, false, false, false);
+        let logging = label_width(220.0, false, false, true);
+        assert!(
+            logging < plain,
+            "ICON: a logging row kept its label the full width"
+        );
+        assert_eq!(
+            plain - logging,
+            12.0 + PART_SPACING,
+            "the icon costs its room"
+        );
+        // A title that still fits a plain row no longer fits once the icon takes its room:
+        // that row offers its whole title as a tip, and the plain row does not.
+        let mut title = String::from("prod");
+        while text_width(&title) <= plain {
+            title.push('m');
+        }
+        title.pop();
+        assert_eq!(row_tip(true, 220.0, &title, false, false, false), None);
+        assert_eq!(
+            row_tip(true, 220.0, &title, false, false, true),
+            Some(title),
+            "the icon pushes an otherwise fitting title into the tip"
+        );
+    }
+
     #[test]
     fn the_label_gets_what_the_rows_parts_leave() {
         let plain = 220.0 - 12.0 - 16.0 - 3.0 - 8.0 - 7.0 - 8.0 - 18.0 - 8.0;
-        assert_eq!(label_width(220.0, false, false), plain);
+        assert_eq!(label_width(220.0, false, false, false), plain);
         assert_eq!(
-            label_width(220.0, true, false),
+            label_width(220.0, true, false, false),
             plain - 7.0,
             "a page icon is wider"
         );
         assert_eq!(
-            label_width(220.0, false, true),
+            label_width(220.0, false, true, false),
             plain - 15.0,
             "a trouble dot and its gap"
         );
-        assert_eq!(label_width(10.0, false, false), 0.0);
+        assert_eq!(label_width(10.0, false, false, false), 0.0);
     }
 
     #[test]
@@ -1067,11 +1124,11 @@ mod tests {
     fn only_a_clipped_row_gets_a_tooltip_and_none_while_tips_are_off() {
         let long = "prod-eu-west-1-bastion-with-a-very-long-name";
         assert_eq!(
-            row_tip(true, 140.0, long, false, false),
+            row_tip(true, 140.0, long, false, false, false),
             Some(long.to_owned())
         );
-        assert_eq!(row_tip(true, 220.0, "zsh", false, false), None);
-        assert_eq!(row_tip(false, 140.0, long, false, false), None);
+        assert_eq!(row_tip(true, 220.0, "zsh", false, false, false), None);
+        assert_eq!(row_tip(false, 140.0, long, false, false, false), None);
     }
 
     #[test]

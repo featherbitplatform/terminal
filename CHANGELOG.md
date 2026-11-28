@@ -2,6 +2,22 @@
 
 All notable changes to featherbit terminal (`fbterm`). The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each version links to its GitHub release, where the downloads are.
 
+## [0.12.0] - 2026-11-28
+
+### Added
+
+- Log a pane's output to a file: `Log output to file…` in the tab menu and the palette asks where to save, writes the pane's existing history first and then every new line as it scrolls up, until `Stop logging output` or the pane closes. A `.txt` file gets plain text, a `.ansi` file keeps the colors, and a tab with a logging pane shows a file icon. Lines that could not be logged are marked in the file with how many ([#119](https://github.com/featherbitplatform/terminal/pull/119)).
+- The terminal's right-click menu can close what you clicked: `Close tab` when the tab has one pane, `Close pane` in a split, asking first while file transfers run, like the shortcut ([#121](https://github.com/featherbitplatform/terminal/pull/121)).
+- Dragging a selection past the top or bottom of a pane scrolls the history and extends the selection, faster the further out the pointer goes ([#122](https://github.com/featherbitplatform/terminal/pull/122)).
+
+### Changed
+
+- While you drag a selection, new output no longer moves the view: the lines under the selection stay put and the selection stays on its text ([#122](https://github.com/featherbitplatform/terminal/pull/122)).
+
+### Fixed
+
+- macOS 26 and later: a fullscreen window no longer shows an empty band across its top ([#120](https://github.com/featherbitplatform/terminal/pull/120)).
+
 ## [0.11.0] - 2026-11-19
 
 ### Added
@@ -249,6 +265,7 @@ The first release: the daily driver milestone, macOS only.
 - Compact scrollback history: a live `scrollback_lines` setting with a Settings confirmation, and memory given back when tabs close ([#2](https://github.com/featherbitplatform/terminal/pull/2)).
 - Unsigned macOS `.dmg` packaging and the release workflow ([#1](https://github.com/featherbitplatform/terminal/pull/1)).
 
+[0.12.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.12.0
 [0.11.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.11.0
 [0.10.1]: https://github.com/featherbitplatform/terminal/releases/tag/v0.10.1
 [0.10.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.10.0

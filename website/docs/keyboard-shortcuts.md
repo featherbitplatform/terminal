@@ -14,7 +14,7 @@ On macOS the shortcuts use `Cmd`, and `Option` only for moving between panes; ne
 
 ## Copy and paste
 
-Select text by dragging with the mouse (double-click selects a word, triple-click a line, `Shift`+click extends the selection).
+Select text by dragging with the mouse (double-click selects a word, triple-click a line, `Shift`+click extends the selection). Dragging past the top or bottom edge of the pane keeps the selection growing while the history scrolls under it, so you can select more than one screen of output; letting go stops the scrolling and leaves the view where you dragged it.
 
 | Action | macOS | Linux and Windows |
 | --- | --- | --- |
@@ -26,6 +26,8 @@ On Linux and Windows `Ctrl+C` is not copy: it goes to the program as usual (it i
 **Right-click** on macOS: it opens a small menu at the pointer with **Copy** and **Paste** and focuses the pane you clicked. **Copy** is enabled when something is selected and copies it exactly like `Cmd+C`, leaving it selected; **Paste** pastes into that pane exactly like `Cmd+V`.
 
 **Right-click** on Linux and Windows: on a selection it copies it to the clipboard and clears the selection. With nothing selected it focuses the pane you clicked and opens the same menu with **Copy** disabled (nothing is selected) and **Paste**, which pastes exactly like `Ctrl+Shift+V`.
+
+The menu ends with **Close pane** when the pane you clicked is one of several in its tab and **Close tab** when it is the tab's only one: it closes the pane you clicked, the same one `Cmd+W` (`Ctrl+Shift+W`) closes after that click, and asks first only when it would end a running transfer.
 
 On every system another right-click while the menu is open does the same at the new point. `Up` and `Down` move in the menu, `Enter` chooses, and `Escape`, a click outside it, switching to another window or resizing the window close it. When the program in the pane uses the mouse itself (an editor or a system monitor with mouse support), a plain right-click goes to the program; hold `Shift` while right-clicking to copy or open the menu instead. Only your own right-click does any of this; nothing a program prints can open the menu or touch the clipboard.
 
@@ -143,6 +145,7 @@ These actions are listed after your profiles, each with its shortcut when it has
 | Open settings file | Open [`settings.toml`](files#settingstoml) in your default app. If the file does not exist yet, it is first created with every setting written out as a comment, showing its default. |
 | Reveal config folder | Show the config folder in your file manager, with `settings.toml` selected on macOS when it exists. The folder is created if it is missing. |
 | Export tab to file… | Save the active tab's text to a file; see [Exporting a tab](#exporting-a-tab). |
+| Log output to file… | Write the focused pane's output to a file as it arrives; see [Logging output to a file](tabs#logging-output-to-a-file). It has no shortcut by default. |
 | Copy password | Put the saved password of the active tab's SSH profile on the clipboard, as the [tab menu](tabs#the-tab-menu) does; nothing happens for a key, agent or local profile. |
 | Rename tab | Give the active tab a name of its own; see [Renaming a tab](tabs#renaming-a-tab). |
 | Reconnect | Reconnect the active tab's dropped SSH panes and restart its exited local programs; see [When a session ends](tabs#when-a-session-ends). Panes still connected are left alone. |
@@ -150,7 +153,7 @@ These actions are listed after your profiles, each with its shortcut when it has
 | Import profiles… | Open the [import window](export-import#importing). It has no shortcut by default. |
 | Quit | Save the layout and quit. |
 
-While the Profiles or Settings tab is the active tab, the palette leaves out the actions that need a terminal: Split right, Split down, Maximize pane, Merge tab into…, Move tile…, Move tile to new tab, Find in pane, Find in this tab, Rename tab and Export tab to file…. Their shortcuts do nothing there either. Select a terminal tab to use them again.
+While the Profiles or Settings tab is the active tab, the palette leaves out the actions that need a terminal: Split right, Split down, Maximize pane, Merge tab into…, Move tile…, Move tile to new tab, Find in pane, Find in this tab, Rename tab, Export tab to file… and Log output to file…. Their shortcuts do nothing there either. Select a terminal tab to use them again.
 
 ## Inside the palette
 
@@ -200,6 +203,7 @@ A shortcut is its modifiers and a key joined by `+`. Modifiers are `ctrl`, `alt`
 | --- | --- |
 | `new_tab`, `close_tab`, `next_tab`, `previous_tab` | New tab, close tab or pane (the focused pane; the tab when it is the last), next and previous tab |
 | `export_tab` | Export tab to file (no default shortcut) |
+| `log_output` | Log output to file (no default shortcut) |
 | `copy_password` | Copy the saved password of the active tab's SSH profile (`Cmd+Shift+K`, `Ctrl+Shift+K`) |
 | `rename_tab` | Rename the active tab (`Cmd+Shift+R`, `Ctrl+Shift+R`) |
 | `reconnect` | Reconnect or restart the active tab's ended sessions (`Cmd+Shift+O`, `Ctrl+Shift+O`) |

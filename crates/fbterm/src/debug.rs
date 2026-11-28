@@ -1,12 +1,15 @@
 //! Debug-build aids that set up a scene at startup (see the list in `main.rs`).
 
+use std::path::PathBuf;
+
 use fbterm_config::ProfileId;
 use fbterm_secrets::SecretKind;
 use iced::Task;
 
-use crate::app::{App, Message, debug_env};
+use crate::app::{App, Delivered, Message, debug_env};
 use crate::editor::EditorMsg;
 use crate::layout::{Axis, Layout};
+use crate::output_log::LogMsg;
 use crate::prompts::{Ask, Dialog};
 use crate::tabs::Pane;
 
@@ -428,6 +431,59 @@ impl App {
                 .chain(iced::widget::operation::move_cursor_to_end(id))
         });
         Task::batch([search, focus])
+    }
+
+    /// `FBTERM_DEMO_LOG=<path>` (debug aid): start logging a window's active tab's focused pane
+    /// to that file about a second after startup (for screenshots): the first window with such a
+    /// pane, lowest window id first, so a window whose active tab is a page tab or still dialing
+    /// is passed over for the next one. The Save dialog is answered by this aid itself, so no
+    /// dialog opens; while no window has a pane ready it waits, retrying, and gives up rather
+    /// than hang a screenshot.
+    pub(crate) fn open_debug_log(&mut self) -> Task<Message> {
+        let Some(path) = debug_env("FBTERM_DEMO_LOG") else {
+            return Task::none();
+        };
+        self.demo_log_pending = true;
+        let path = PathBuf::from(path);
+        Task::perform(
+            async { tokio::time::sleep(std::time::Duration::from_millis(900)).await },
+            move |()| Message::DebugLog {
+                path: path.clone(),
+                left: 8,
+            },
+        )
+    }
+
+    pub(crate) fn debug_log(&mut self, path: PathBuf, left: u8) -> Task<Message> {
+        let ready = self.windows.iter().find_map(|(wid, w)| {
+            let pane = w.active_tab()?.focused_pane();
+            let terminal = pane.terminal()?.clone();
+            Some((*wid, pane.id, terminal))
+        });
+        let Some((wid, pane, terminal)) = ready else {
+            if left > 1 {
+                return Task::perform(
+                    async { tokio::time::sleep(std::time::Duration::from_millis(400)).await },
+                    move |()| Message::DebugLog {
+                        path: path.clone(),
+                        left: left - 1,
+                    },
+                );
+            }
+            self.demo_log_pending = false;
+            tracing::warn!("FBTERM_DEMO_LOG: no pane was up to log");
+            return Task::none();
+        };
+        // Answer the Save dialog this aid skipped: the file work starts on the blocking
+        // pool, as the answer of a real dialog does. The aid stops waiting for its pane at
+        // the `Started` message this answer produces, with the log's real state (see
+        // `App::log_msg`).
+        self.log_msg(LogMsg::Chosen {
+            window: wid,
+            pane,
+            terminal: Delivered::new(terminal),
+            path: Some(path),
+        })
     }
 
     /// `FBTERM_DEMO_PROMPT=hostkey|password|keyfile|changed|unlock|setpassword` (debug aid): show a sample dialog in the

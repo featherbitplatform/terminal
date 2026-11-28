@@ -268,7 +268,7 @@ pub fn modifiers(chord: Chord) -> Modifiers {
 mod tests {
     use super::*;
 
-    const ALL: [Action; 47] = [
+    const ALL: [Action; 48] = [
         Action::NewTab,
         Action::CloseTab,
         Action::CopyPassword,
@@ -298,6 +298,7 @@ mod tests {
         Action::OpenSettingsFile,
         Action::RevealConfigFolder,
         Action::ExportTab,
+        Action::LogOutput,
         Action::Find,
         Action::FindAll,
         Action::FindNext,

@@ -202,6 +202,13 @@ pub(crate) enum Message {
     },
     /// Debug aid: the rename field on the first window's active tab, with this text.
     DebugRename(String),
+    /// Debug aid: start logging a window's active tab's focused pane to this file (the first
+    /// window with such a pane, lowest window id first); `left` is how many more times it may
+    /// wait for a pane that is up.
+    DebugLog {
+        path: PathBuf,
+        left: u8,
+    },
     Editor(EditorMsg),
     Settings(SettingsMsg),
     /// The Color schemes tab.
@@ -212,6 +219,8 @@ pub(crate) enum Message {
     Archive(ArchiveMsg),
     /// Exporting a tab to a file.
     Export(crate::export::ExportMsg),
+    /// Logging a pane's output to a file.
+    Log(crate::output_log::LogMsg),
     Prompt(PromptMsg),
     /// The main password dialogs and moving saved secrets.
     Vault(crate::saved_secrets::VaultMsg),
@@ -491,6 +500,20 @@ pub struct App {
     pub(crate) exporting: Option<window::Id>,
     /// The last export's outcome, shown in the window it ran in until dismissed.
     pub(crate) export_notice: Option<crate::export::ExportNotice>,
+    /// The panes logging their output to a file right now: each with the file and the id of
+    /// that pane's running log (the source for menus, the tab icon and the palette row; the
+    /// id is what tells a running log's end from an older log's late report — see
+    /// [`crate::output_log`]).
+    pub(crate) output_logs: HashMap<PaneId, (PathBuf, u64)>,
+    /// Panes whose log Save dialog is open: one at a time per pane, so a second row press
+    /// can't queue a second file for it (see [`App::toggle_log`], and the same guard the
+    /// export dialog keeps in `exporting`).
+    pub(crate) log_dialogs: HashSet<PaneId>,
+    /// The last logging outcome, shown in the window it ran in until dismissed.
+    pub(crate) log_notice: Option<crate::export::ExportNotice>,
+    /// `FBTERM_DEMO_LOG` (debug aid): the demo log has not reached its pane yet, so a
+    /// screenshot waits (see [`App::first_window_ready`] and `vault.demo_pending`).
+    pub(crate) demo_log_pending: bool,
     /// A newer release found by the update check (cleared when `check_updates` goes off).
     pub(crate) update_available: Option<crate::update::Available>,
     /// The last theme catalog loaded in this run (kept in memory only, never on disk).
@@ -634,6 +657,17 @@ fn query_mode(id: window::Id, drawn: bool) -> Task<Message> {
         .then(move |()| window::is_maximized(id))
         .map(move |m| Message::WindowMaximized(id, m));
     Task::batch([now, settled, maximized, maximized_settled])
+}
+
+/// Record `id`'s fullscreen state in `set` and report whether it changed. [`query_mode`] asks
+/// for the mode again after every resize, so the same state arrives several times in a row and
+/// only a real change may act on it.
+fn fullscreen_changed(set: &mut HashSet<window::Id>, id: window::Id, fullscreen: bool) -> bool {
+    if fullscreen {
+        set.insert(id)
+    } else {
+        set.remove(&id)
+    }
 }
 
 /// The chrome cell the app switches: the one every window reads, or in tests one of its own,
@@ -851,6 +885,10 @@ impl App {
                 .and_then(|v| crate::tooltip::DemoTip::parse(&v.to_string_lossy())),
             exporting: None,
             export_notice: None,
+            output_logs: HashMap::new(),
+            log_dialogs: HashSet::new(),
+            log_notice: None,
+            demo_log_pending: false,
             ui_scale: debug_env("FBTERM_SCALE")
                 .and_then(|v| v.to_string_lossy().parse::<f32>().ok())
                 .filter(|s| s.is_finite() && (0.25..=4.0).contains(s))
@@ -908,6 +946,7 @@ impl App {
         task = task.chain(app.open_debug_prompt());
         task = task.chain(app.open_debug_find());
         task = task.chain(app.open_debug_rename());
+        task = task.chain(app.open_debug_log());
         task = task.chain(app.open_debug_files());
         let demo_vault = app.open_debug_vault();
         (app, Task::batch([demo_vault, task]))
@@ -1116,6 +1155,10 @@ impl App {
         }
         // `FBTERM_DEMO_RENAME`: the field opens after about a second.
         if debug_env("FBTERM_DEMO_RENAME").is_some() && self.renaming.is_none() {
+            return false;
+        }
+        // `FBTERM_DEMO_LOG`: the log icon shows once the aid has found its pane.
+        if self.demo_log_pending {
             return false;
         }
         self.windows
@@ -1366,6 +1409,11 @@ impl App {
                 if !self.closing.remove(&id) {
                     self.quitting = true;
                 }
+                // Closing the window ends its panes' logs: stop them under this lock, while
+                // the terminals are alive, so the screen at close time reaches the file now
+                // and not when a session task happens to release its terminal. The writers'
+                // `Ended` messages still remove the panes from `output_logs`.
+                self.stop_window_logs(id);
                 // Dropping the window's tabs closes their sessions and abandons their dials;
                 // its dialogs answer "no".
                 let freed = self
@@ -1417,11 +1465,16 @@ impl App {
                 if self.export_notice.as_ref().is_some_and(|n| n.window == id) {
                     self.export_notice = None;
                 }
+                if self.log_notice.as_ref().is_some_and(|n| n.window == id) {
+                    self.log_notice = None;
+                }
                 // A dialog that never answers (its window went away) must not block exports;
                 // a write already running finishes and reports nowhere.
                 if self.exporting == Some(id) {
                     self.exporting = None;
                 }
+                // A log dialog of a pane in this window can answer nothing now either.
+                self.log_dialogs.retain(|pane| !gone.contains(pane));
                 if self.focused == Some(id) {
                     self.focused = self.windows.keys().next().copied();
                 }
@@ -1463,8 +1516,22 @@ impl App {
             }
             Message::DebugFind { all, query } => self.debug_find(all, query),
             Message::DebugRename(text) => self.debug_rename(text),
+            Message::DebugLog { path, left } => self.debug_log(path, left),
             Message::Editor(msg) => self.editor_msg(msg),
             Message::Export(msg) => self.export_msg(msg),
+            Message::Log(msg) => {
+                let changed_logging = matches!(
+                    msg,
+                    crate::output_log::LogMsg::Started { .. }
+                        | crate::output_log::LogMsg::Ended { .. }
+                );
+                let task = self.log_msg(msg);
+                if changed_logging {
+                    // A log started or ended: the palette rows name what pressing does now.
+                    self.refresh_palettes();
+                }
+                task
+            }
             Message::Settings(msg) => self.settings_msg(msg),
             Message::Schemes(msg) => self.schemes_msg(msg),
             Message::FontsScanned(faces) => self.fonts_scanned(&faces),
@@ -1476,6 +1543,7 @@ impl App {
             Message::EditorDuplicated(seq, result) => self.editor_duplicated(seq, result),
             Message::ExitWaitOver => {
                 tracing::warn!("quitting while saved secrets are still being written");
+                self.finish_logs();
                 iced::exit()
             }
             Message::WindowScale(id, s) => {
@@ -1500,12 +1568,16 @@ impl App {
                 Task::batch([self.window_resized(id, size), query_mode(id, drawn)])
             }
             Message::WindowMode(id, mode) => {
-                if mode == window::Mode::Fullscreen {
-                    self.fullscreen.insert(id);
+                let fullscreen = mode == window::Mode::Fullscreen;
+                if fullscreen_changed(&mut self.fullscreen, id, fullscreen) {
+                    // Entering native fullscreen hides the corner toolbar (AppKit draws it as a
+                    // band in its own fullscreen strip), leaving shows it again.
+                    chrome::set_corner_toolbar_shown(id, !fullscreen)
                 } else {
-                    self.fullscreen.remove(&id);
+                    // The mode is re-queried after every resize: a report of the state the
+                    // window is already in changes nothing.
+                    Task::none()
                 }
-                Task::none()
             }
             Message::WindowMaximized(id, maximized) => {
                 if maximized {
@@ -1549,6 +1621,7 @@ impl App {
                         Err(e) => eprintln!("screenshot failed: {e}"),
                     }
                 }
+                self.finish_logs();
                 iced::exit()
             }
         }
@@ -1656,5 +1729,56 @@ mod query_mode_tests {
         // And the maximized state now and once settled: an X11 window manager can update it
         // after the resize, and the controls' glyph and the edges follow it.
         assert_eq!(query_mode(id, true).units(), 4);
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_changed_tests {
+    use super::fullscreen_changed;
+    use iced::window;
+    use std::collections::HashSet;
+
+    /// The mode is re-queried after every resize, so the app acts on a window's fullscreen
+    /// state only when it really changes: entering hides the corner toolbar once, leaving shows
+    /// it once, and every window keeps its own state.
+    #[test]
+    fn entering_and_leaving_fullscreen_change_the_toolbar_once() {
+        let id = window::Id::unique();
+        let mut fullscreen = HashSet::new();
+        assert!(
+            fullscreen_changed(&mut fullscreen, id, true),
+            "a window that has just gone fullscreen must hide its corner toolbar once"
+        );
+        for _ in 0..3 {
+            assert!(
+                !fullscreen_changed(&mut fullscreen, id, true),
+                "a window already fullscreen must not hide its corner toolbar again"
+            );
+        }
+        assert!(
+            fullscreen_changed(&mut fullscreen, id, false),
+            "a window that has just left fullscreen must show its corner toolbar once"
+        );
+        for _ in 0..3 {
+            assert!(
+                !fullscreen_changed(&mut fullscreen, id, false),
+                "a window that is not fullscreen must not show its corner toolbar again"
+            );
+        }
+        // A second window keeps its own state: its first report is a change, while the first
+        // window's report of the state it is already in is not.
+        let other = window::Id::unique();
+        assert!(
+            fullscreen_changed(&mut fullscreen, other, true),
+            "another window going fullscreen has its own change to report"
+        );
+        assert!(
+            !fullscreen_changed(&mut fullscreen, id, false),
+            "a window that is not fullscreen must not show its corner toolbar again"
+        );
+        assert!(
+            !fullscreen_changed(&mut fullscreen, other, true),
+            "a window already fullscreen must not hide its corner toolbar again"
+        );
     }
 }

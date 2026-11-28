@@ -400,9 +400,11 @@ impl App {
     }
 
     /// End the process, once the editor's saved-secret write (if one runs) has ended or
-    /// [`EXIT_WAIT`] has passed, so the write is never cut off.
+    /// [`EXIT_WAIT`] has passed, so the write is never cut off, and once every pane log has
+    /// had its bounded wait to finish its final flush (see [`App::finish_logs`]).
     pub(crate) fn exit_when_idle(&mut self) -> Task<Message> {
         if self.exit_now() {
+            self.finish_logs();
             return iced::exit();
         }
         if std::mem::replace(&mut self.exit_waiting, true) {

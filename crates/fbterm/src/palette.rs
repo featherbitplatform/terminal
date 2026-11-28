@@ -257,6 +257,7 @@ fn actions() -> Vec<PaletteItem> {
         (Action::FindInTab, "Find in this tab"),
         (Action::FindAll, "Find in all tabs"),
         (Action::ExportTab, "Export tab to file…"),
+        (Action::LogOutput, "Log output to file…"),
         (Action::CopyPassword, "Copy password"),
         (Action::RenameTab, "Rename tab"),
         (Action::EditProfiles, "Profiles"),
@@ -779,6 +780,7 @@ mod tests {
                 "Find in this tab",
                 "Find in all tabs",
                 "Export tab to file\u{2026}",
+                "Log output to file\u{2026}",
                 "Copy password",
                 "Rename tab",
                 "Profiles",
@@ -938,7 +940,7 @@ mod tests {
         };
         assert_eq!(detail("bastion").as_deref(), Some("root@b.example.com"));
         assert_eq!(detail("web").as_deref(), Some("root@10.0.0.5 via bastion"));
-        assert_eq!(list.iter().filter(|i| i.is_action()).count(), 27);
+        assert_eq!(list.iter().filter(|i| i.is_action()).count(), 28);
     }
 
     #[test]
