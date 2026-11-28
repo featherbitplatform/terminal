@@ -964,7 +964,7 @@ struct TabBar<'b> {
     renaming: Option<&'b crate::tab_rename::Renaming>,
     /// Panes whose output is being logged, with the file each writes (see
     /// [`crate::output_log`]): a tab holding one carries the file icon.
-    logs: &'b HashMap<PaneId, PathBuf>,
+    logs: &'b HashMap<PaneId, (PathBuf, u64)>,
     /// The tabs sit on the bar (tabs on top); with tabs on the left the bar holds only its
     /// buttons and paints plain.
     tabs_in_bar: bool,

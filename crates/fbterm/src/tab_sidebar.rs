@@ -274,7 +274,7 @@ pub(crate) struct Sidebar<'b> {
     pub items: &'b [Item],
     /// Panes whose output is being logged, with the file each writes (see
     /// [`crate::output_log`]): a row whose tab holds one carries the file icon.
-    pub logs: &'b HashMap<PaneId, PathBuf>,
+    pub logs: &'b HashMap<PaneId, (PathBuf, u64)>,
     /// The group of the tile being carried, if one is: where it may become a tab.
     pub tile_group: Option<&'b Group>,
     /// The rename under way in this window, if any: its row shows the field.

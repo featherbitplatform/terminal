@@ -500,9 +500,11 @@ pub struct App {
     pub(crate) exporting: Option<window::Id>,
     /// The last export's outcome, shown in the window it ran in until dismissed.
     pub(crate) export_notice: Option<crate::export::ExportNotice>,
-    /// The panes logging their output to a file right now, and which file (the source for
-    /// menus, the tab icon and the palette row: see [`crate::output_log`]).
-    pub(crate) output_logs: HashMap<PaneId, PathBuf>,
+    /// The panes logging their output to a file right now: each with the file and the id of
+    /// that pane's running log (the source for menus, the tab icon and the palette row; the
+    /// id is what tells a running log's end from an older log's late report — see
+    /// [`crate::output_log`]).
+    pub(crate) output_logs: HashMap<PaneId, (PathBuf, u64)>,
     /// Panes whose log Save dialog is open: one at a time per pane, so a second row press
     /// can't queue a second file for it (see [`App::toggle_log`], and the same guard the
     /// export dialog keeps in `exporting`).

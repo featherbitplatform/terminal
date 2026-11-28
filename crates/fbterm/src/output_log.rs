@@ -93,16 +93,44 @@ fn file_name(path: &Path) -> String {
 }
 
 /// The tab icon's tooltip: one line per pane of that tab that is logging, in the tab's own
-/// pane order (`logs` maps every logging pane to its file). `None` when the tab logs none.
-pub(crate) fn tab_log_lines(panes: &[Pane], logs: &HashMap<PaneId, PathBuf>) -> Option<String> {
+/// pane order (`logs` maps every logging pane to its file and log id). `None` when the tab
+/// logs none.
+pub(crate) fn tab_log_lines(
+    panes: &[Pane],
+    logs: &HashMap<PaneId, (PathBuf, u64)>,
+) -> Option<String> {
     let lines: Vec<String> = panes
         .iter()
         .filter_map(|pane| {
             logs.get(&pane.id)
-                .map(|path| format!("Logging to {}", file_name(path)))
+                .map(|(path, _)| format!("Logging to {}", file_name(path)))
         })
         .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// A path as the file it names: the parent folder canonicalized when it can be (a folder that
+/// does not exist yet leaves the path as given, and nothing opens at it below), so two names
+/// for one file — `a/../out.txt` and `out.txt` — compare the same to the check below.
+fn log_key(path: &Path) -> PathBuf {
+    let name = path.file_name().map(Path::new);
+    match path
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(name)
+    {
+        Some((folder, name)) => folder.join(name),
+        None => path.to_path_buf(),
+    }
+}
+
+/// Whether some pane other than `pane` already logs to `path`'s file. One file holds one
+/// running log: a writer has it open, and a second start would truncate what the first is
+/// still appending, so the app refuses the second file choice before anything opens.
+fn another_log_to(logs: &HashMap<PaneId, (PathBuf, u64)>, pane: PaneId, path: &Path) -> bool {
+    let key = log_key(path);
+    logs.iter()
+        .any(|(other, (logged, _))| *other != pane && log_key(logged) == key)
 }
 
 /// The notice text for a start that failed: [`LogError`]'s own words, except for the file
@@ -245,6 +273,17 @@ impl App {
                 if self.pane_mut(pane).is_none() {
                     return Task::none();
                 }
+                // One file holds one running log: another pane's writer has this path open,
+                // and opening it again would truncate the log that file is under. Refuse
+                // before anything opens — the running log's file is left exactly as it is.
+                if another_log_to(&self.output_logs, pane, &path) {
+                    self.log_notice = Some(notice(
+                        window,
+                        NoticeKind::Info,
+                        format!("Another pane is already logging to {}.", file_name(&path)),
+                    ));
+                    return Task::none();
+                }
                 let format = ExportFormat::from_path(&path);
                 let path_for_msg = path.clone();
                 self.run_blocking(
@@ -266,13 +305,21 @@ impl App {
                 path,
                 started,
             } => {
+                // `FBTERM_DEMO_LOG` (see `App::debug_log`): the start is answered now, so
+                // the screenshot aid no longer holds the first window back — and only now:
+                // the log's state changes with this message, not when the dialog answered.
+                self.demo_log_pending = false;
                 let Some(started) = started.take() else {
                     return Task::none();
                 };
                 match started {
                     Ok(handle) => {
                         tracing::info!(path = %path.display(), "logging a pane");
-                        self.output_logs.insert(pane, path.clone());
+                        // The record carries the log's id: it is what this log's `Ended`
+                        // answers to, and what a refused file check compares against never
+                        // — only the path does (see [`another_log_to`]).
+                        let log_id = handle.id;
+                        self.output_logs.insert(pane, (path.clone(), log_id));
                         // The handle's wait on the blocking pool is what carries the
                         // writer's end (a toggle, a Settings scrollback change, the pane's
                         // close or a write error) back as an `Ended` message.
@@ -281,6 +328,7 @@ impl App {
                                 tokio::task::spawn_blocking(move || handle.wait())
                                     .await
                                     .unwrap_or_else(|e| LogEnded {
+                                        id: log_id,
                                         path,
                                         error: Some(format!("Could not wait for the log: {e}")),
                                     })
@@ -304,9 +352,14 @@ impl App {
                 let Some(ended) = ended.take() else {
                     return Task::none();
                 };
-                // Only the log this report is about loses its entry: a pane that chose a
-                // newer file before the old writer finished keeps its newer one.
-                if self.output_logs.get(&pane) == Some(&ended.path) {
+                // Only the log this report is about loses its entry: ids are dealt once, so
+                // this one names this writer's log and no other — a pane that stopped a log
+                // and started a newer one, even to the same file, keeps its newer entry.
+                if self
+                    .output_logs
+                    .get(&pane)
+                    .is_some_and(|(_, log)| *log == ended.id)
+                {
                     self.output_logs.remove(&pane);
                 }
                 let Some(error) = ended.error else {
@@ -501,8 +554,10 @@ mod tests {
         let p = profile("a");
         let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
         let a = ids[0];
-        app.output_logs.insert(a, PathBuf::from("/tmp/logged.txt"));
+        app.output_logs
+            .insert(a, (PathBuf::from("/tmp/logged.txt"), 1));
         let ended = LogEnded {
+            id: 1,
             path: PathBuf::from("/tmp/logged.txt"),
             error: Some("disk full".into()),
         };
@@ -532,6 +587,7 @@ mod tests {
 
     #[test]
     fn toggling_a_logging_pane_stops_it() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
         let p = profile("a");
         let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
         let a = ids[0];
@@ -542,7 +598,7 @@ mod tests {
         let handle = start_log(&terminal, &path, ExportFormat::Plain).unwrap();
         // What the Started message does (its wait task is the dialog's chain, which tests
         // never run).
-        app.output_logs.insert(a, path.clone());
+        app.output_logs.insert(a, (path.clone(), handle.id));
         let _ = app.update(Message::Shortcut(wid, Action::LogOutput));
         assert!(
             terminal.lock().log_path().is_none(),
@@ -590,6 +646,7 @@ mod tests {
 
     #[test]
     fn two_panes_of_one_tab_log_to_two_files() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
         let p = profile("a");
         let (mut app, wid, ids) = app_with(
             &p,
@@ -599,14 +656,16 @@ mod tests {
         let dir = dir("two-files");
         choose(&mut app, wid, a, dir.join("first.txt"));
         choose(&mut app, wid, b, dir.join("second.txt"));
-        assert_eq!(
-            app.output_logs.get(&a),
-            Some(&dir.join("first.txt")),
+        assert!(
+            app.output_logs
+                .get(&a)
+                .is_some_and(|(p, _)| *p == dir.join("first.txt")),
             "TWO: the first pane lost its log"
         );
-        assert_eq!(
-            app.output_logs.get(&b),
-            Some(&dir.join("second.txt")),
+        assert!(
+            app.output_logs
+                .get(&b)
+                .is_some_and(|(p, _)| *p == dir.join("second.txt")),
             "TWO: the second pane lost its log"
         );
         assert!(
@@ -619,6 +678,7 @@ mod tests {
 
     #[test]
     fn a_moved_pane_keeps_its_log() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
         let p = profile("a");
         let (mut app, wid, ids) = app_with(
             &p,
@@ -636,8 +696,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// One file holds one running log: a second pane that picks the file a first pane is
+    /// writing to is refused before anything opens, so the running log's file is never
+    /// truncated from under it.
+    #[test]
+    fn a_second_pane_cannot_log_to_the_same_file() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(
+            &p,
+            vec![pane_with_title(&p, "first"), pane_with_title(&p, "second")],
+        );
+        let (a, b) = (ids[0], ids[1]);
+        let dir = dir("same-file");
+        let shared = dir.join("shared.txt");
+        choose(&mut app, wid, a, shared.clone());
+        // The second pane answers its dialog with the very same file.
+        choose(&mut app, wid, b, shared.clone());
+        assert!(
+            !app.pane_logging(b),
+            "SAMEFILE: a second pane started logging to the running log's file"
+        );
+        assert!(
+            app.pane_logging(a),
+            "SAMEFILE: the running log lost its record to the refused choice"
+        );
+        let terminal = app.pane_mut(b).unwrap().1.terminal().cloned().unwrap();
+        assert!(
+            terminal.lock().log_path().is_none(),
+            "SAMEFILE: the refused pane installed a sink on its terminal"
+        );
+        let notice = app
+            .log_notice
+            .clone()
+            .expect("SAMEFILE: the refused choice left no notice");
+        assert_eq!(
+            notice.text, "Another pane is already logging to shared.txt.",
+            "the notice names the file that is busy"
+        );
+        assert_eq!(
+            notice.kind,
+            NoticeKind::Info,
+            "a refusal is an info, not an error"
+        );
+        assert_eq!(notice.window, wid, "the notice shows in the pane's window");
+        // The refused choice never touched the file: the running log is the only writer,
+        // and its own stop is what writes the file.
+        app.finish_logs();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pane closed while logging ends its log: the last reference to its terminal is the
+    /// pane's own, so `drop`ping the pane stops the log (see `fbterm_term::Terminal::drop`),
+    /// the writer flushes the screen it was holding and closes the file, and the writer's
+    /// end report — keyed to the log's id — removes the pane from the app's records.
+    #[test]
+    fn closing_a_logging_pane_ends_its_log() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
+        let p = profile("a");
+        let (mut app, wid, ids) = app_with(
+            &p,
+            vec![pane_with_title(&p, "first"), pane_with_title(&p, "second")],
+        );
+        let a = ids[0];
+        let dir = dir("pane-close-ends");
+        let path = dir.join("out.txt");
+        // Feed through a borrow that ends right here: the pane must hold the last strong
+        // reference for the close to be what ends the log, exactly as in the app.
+        app.pane_mut(a)
+            .unwrap()
+            .1
+            .terminal()
+            .unwrap()
+            .lock()
+            .feed(b"one\r\ntwo\r\ntail");
+        choose(&mut app, wid, a, path.clone());
+        let (logged, id) = app
+            .output_logs
+            .get(&a)
+            .cloned()
+            .expect("PANEEND: the pane never got its log");
+        let _ = app.close_pane(wid, a);
+        assert!(
+            fbterm_term::wait_all_logs(LOG_FLUSH_WAIT),
+            "PANEEND: the closed pane's log writer kept running"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text, "one\ntwo\ntail\n",
+            "PANEEND: closing the pane left its screen unflushed: {text:?}"
+        );
+        // The writer's report (the handle's wait maps it in the app) names this log by id
+        // and removes the closed pane's entry.
+        let _ = app.update(Message::Log(LogMsg::Ended {
+            pane: a,
+            ended: Delivered::new(LogEnded {
+                id,
+                path: logged,
+                error: None,
+            }),
+        }));
+        assert!(
+            !app.pane_logging(a),
+            "PANEEND: the closed pane stayed in output_logs"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn scrollback_zero_refuses_and_stops() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
         let p = profile("a");
         let (mut app, wid, ids) = app_with(
             &p,
@@ -735,7 +903,8 @@ mod tests {
             "Log output to file…",
             "PALETTE: the row names the dialog"
         );
-        app.output_logs.insert(a, PathBuf::from("/tmp/logged.txt"));
+        app.output_logs
+            .insert(a, (PathBuf::from("/tmp/logged.txt"), 1));
         app.refresh_palettes();
         assert_eq!(
             row(&app),
@@ -761,8 +930,8 @@ mod tests {
         // The first and the third pane log (the middle one does not), each in a folder of its
         // own: the tip names the files, never the folders.
         app.output_logs
-            .insert(ids[0], dir.join("a").join("out.txt"));
-        app.output_logs.insert(ids[2], dir.join("b.ansi"));
+            .insert(ids[0], (dir.join("a").join("out.txt"), 1));
+        app.output_logs.insert(ids[2], (dir.join("b.ansi"), 2));
         let panes = &app.windows[&wid].tabs[0].panes;
         assert_eq!(
             tab_log_lines(panes, &app.output_logs),
@@ -779,6 +948,7 @@ mod tests {
 
     #[test]
     fn finish_logs_flushes_the_screen() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
         let p = profile("a");
         let (mut app, _, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
         let a = ids[0];
@@ -796,7 +966,7 @@ mod tests {
             t.feed(b"tail");
         }
         let handle = start_log(&terminal, &path, ExportFormat::Plain).unwrap();
-        app.output_logs.insert(a, path.clone());
+        app.output_logs.insert(a, (path.clone(), handle.id));
         app.finish_logs(); // what every quit path does before the process ends
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
@@ -811,6 +981,7 @@ mod tests {
 
     #[test]
     fn closing_a_window_flushes_its_logs() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
         let p = profile("a");
         let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
         let a = ids[0];
@@ -847,6 +1018,7 @@ mod tests {
     /// panes are dropped.
     #[test]
     fn closing_a_window_stops_a_log_not_yet_reported() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
         let p = profile("a");
         let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
         let a = ids[0];
@@ -881,19 +1053,36 @@ mod tests {
         let p = profile("a");
         let (mut app, _, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
         let a = ids[0];
-        let newer = PathBuf::from("/tmp/newer.txt");
-        app.output_logs.insert(a, newer.clone());
+        // The pane logged to one file, stopped, and chose the very same file again: ids
+        // are dealt once, so an older log's end — same file, different log — may not
+        // remove the entry the newer log stands on.
+        let path = PathBuf::from("/tmp/re.log");
+        app.output_logs.insert(a, (path.clone(), 5));
         let _ = app.update(Message::Log(LogMsg::Ended {
             pane: a,
             ended: Delivered::new(LogEnded {
-                path: PathBuf::from("/tmp/older.txt"),
+                id: 3,
+                path: path.clone(),
                 error: None,
             }),
         }));
         assert_eq!(
             app.output_logs.get(&a),
-            Some(&newer),
-            "OLDEND: a running log lost its entry to an older end"
+            Some(&(path.clone(), 5)),
+            "OLDEND: a running log lost its entry to an older log's end"
+        );
+        // The newer log's own end removes it, whatever its file says.
+        let _ = app.update(Message::Log(LogMsg::Ended {
+            pane: a,
+            ended: Delivered::new(LogEnded {
+                id: 5,
+                path,
+                error: Some("gone".into()),
+            }),
+        }));
+        assert!(
+            !app.pane_logging(a),
+            "NEWEND: the log's own end did not remove the pane"
         );
     }
 
@@ -945,6 +1134,7 @@ mod tests {
 
     #[test]
     fn a_stopped_log_is_removed_when_it_ends() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
         let p = profile("a");
         let (mut app, wid, ids) = app_with(&p, vec![pane_with_title(&p, "a")]);
         let a = ids[0];
@@ -953,16 +1143,23 @@ mod tests {
         let terminal = app.pane_mut(a).unwrap().1.terminal().cloned().unwrap();
         terminal.lock().feed(b"done\r\n");
         choose(&mut app, wid, a, path.clone());
+        let (_, id) = app
+            .output_logs
+            .get(&a)
+            .cloned()
+            .expect("ENDREM: no log was recorded");
         let _ = app.update(Message::Shortcut(wid, Action::LogOutput)); // the user's stop
         fbterm_term::wait_all_logs(LOG_FLUSH_WAIT);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "done\n", "the stopped log holds what the pane held");
         // The writer has reported; in the app its report arrives as this message (the
-        // handle's wait task maps it), carrying the same path.
+        // handle's wait task maps it), carrying this log's id.
+        let logged = path.clone();
         let _ = app.update(Message::Log(LogMsg::Ended {
             pane: a,
             ended: Delivered::new(LogEnded {
-                path: path.clone(),
+                id,
+                path: logged,
                 error: None,
             }),
         }));

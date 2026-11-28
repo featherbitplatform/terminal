@@ -428,7 +428,8 @@ mod tests {
         let (a, b) = (profile("a"), profile("b"));
         let (mut app, wid) = app_with_tabs(&[a.clone(), b.clone()], &[a, b]);
         let pane = app.windows[&wid].tabs[0].panes[0].id;
-        app.output_logs.insert(pane, PathBuf::from("/tmp/out.txt"));
+        app.output_logs
+            .insert(pane, (PathBuf::from("/tmp/out.txt"), 1));
         let _ = app.open_tab_menu(wid, 0, Point::ORIGIN);
         let m = app.context_menu.clone().unwrap();
         assert_eq!(
@@ -467,7 +468,7 @@ mod tests {
         }
         // Only the pane that is not focused is writing a log.
         app.output_logs
-            .insert(other, PathBuf::from("/tmp/other.txt"));
+            .insert(other, (PathBuf::from("/tmp/other.txt"), 1));
         let _ = app.open_tab_menu(wid, 0, Point::ORIGIN);
         assert_eq!(
             app.context_menu.clone().unwrap().items,
@@ -484,6 +485,7 @@ mod tests {
     /// ends that tab's focused pane's log, not the active tab's.
     #[test]
     fn the_menu_on_a_background_tab_stops_that_tabs_log() {
+        let _guard = fbterm_term::LOG_TEST_LOCK.lock();
         let (a, b) = (profile("a"), profile("b"));
         let (mut app, wid) = app_with_tabs(&[a.clone(), b.clone()], &[a, b]);
         let pane = app.windows[&wid].tabs[0].panes[0].id;
@@ -495,7 +497,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bg.txt");
         let handle = fbterm_term::start_log(&terminal, &path, ExportFormat::Plain).unwrap();
-        app.output_logs.insert(pane, path.clone());
+        app.output_logs.insert(pane, (path.clone(), handle.id));
         // The menu opens on tab 0 while tab 1 is the active one.
         app.windows.get_mut(&wid).unwrap().active = 1;
         let _ = app.open_tab_menu(wid, 0, Point::ORIGIN);
@@ -512,7 +514,13 @@ mod tests {
             terminal.lock().log_path().is_none(),
             "BGLOG: the menu left the background tab logging"
         );
-        drop(handle);
+        // End within the guard's hold: no writer of this test can outlive it and skew
+        // another test's `wait_all_logs` (see `fbterm_term::LOG_TEST_LOCK`).
+        let ended = handle.wait();
+        assert_eq!(
+            ended.error, None,
+            "BGLOG: the stopped log did not close cleanly"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

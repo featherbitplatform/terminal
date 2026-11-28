@@ -65,7 +65,7 @@ A right-click never selects the tab. Only your own right-click opens the menu: n
 
 ## Logging output to a file
 
-Choose **Log output to file…** in the [tab menu](#the-tab-menu) or in the palette, and the focused pane's output is written to a file as it arrives. While the focused pane logs, the tab menu and the palette row read **Stop logging output**, and choosing either ends the log. Logging is per pane: each pane of a split tab can log to its own file, and a pane keeps its log when it is moved to another tab or merged. The action has no shortcut by default; give it one in Settings, **Keyboard** (Tabs group), or with `log_output` in the [`[keys]` table](keyboard-shortcuts#the-keys-table).
+Choose **Log output to file…** in the [tab menu](#the-tab-menu) or in the palette, and the focused pane's output is written to a file as it arrives. While the focused pane logs, the tab menu and the palette row read **Stop logging output**, and choosing either ends the log. Logging is per pane: each pane of a split tab can log to its own file, and a pane keeps its log when it is moved to another tab or merged. Two panes cannot log to one file: choosing a file another pane is already writing to changes nothing, and a notice says the file is busy, so the running log keeps its file whole. The action has no shortcut by default; give it one in Settings, **Keyboard** (Tabs group), or with `log_output` in the [`[keys]` table](keyboard-shortcuts#the-keys-table).
 
 The Save dialog opens with a name like `zsh 2026-10-24 15.30.txt`, the pane's title and the local time. The extension you save with picks the format: `.txt` is plain text, `.ansi` keeps the colors and text styles as escape sequences. A compressed name (`.gz`) is refused: a running log must stay readable, so gzip is offered only for [exporting a tab](keyboard-shortcuts#exporting-a-tab).
 
@@ -86,7 +86,7 @@ In normal use every line reaches the file. In these rare cases a line `[fbterm: 
 - Scrollback set below the pane's own height, where a whole screenful can scroll out before the log catches up.
 - A program clearing the screen and history inside one synchronized update, before the screen's lines were written.
 - A burst larger than the scrollback inside one synchronized update, which enters history in one step.
-- A terminal reset (`reset`) drops the screen without logging it, without a marker line.
+- A terminal reset (`reset`) drops the screen without logging it — the lines already scrolled into history are written first, and only the rows the reset wipes from the screen are lost — without a marker line.
 - A resize right after logging starts may mark some of the history the writer had not reached as not logged.
 - Closing a pane right after logging starts can leave its oldest history lines unwritten, without a marker line.
 - Changing the width can write a long wrapped line twice, or write again the rows a resize brings back from history.

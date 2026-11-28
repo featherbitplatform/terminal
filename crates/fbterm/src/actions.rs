@@ -421,7 +421,7 @@ fn terminal_active(window: Option<&WindowState>) -> bool {
 /// for what pressing it does now: the focused pane logging gets `Stop logging output`.
 fn items_for(
     window: Option<&WindowState>,
-    logging: &HashMap<PaneId, PathBuf>,
+    logging: &HashMap<PaneId, (PathBuf, u64)>,
     mut items: Vec<PaletteItem>,
 ) -> Vec<PaletteItem> {
     if !terminal_active(window) {

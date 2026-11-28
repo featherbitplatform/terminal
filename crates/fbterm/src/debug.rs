@@ -474,9 +474,10 @@ impl App {
             tracing::warn!("FBTERM_DEMO_LOG: no pane was up to log");
             return Task::none();
         };
-        self.demo_log_pending = false;
         // Answer the Save dialog this aid skipped: the file work starts on the blocking
-        // pool, as the answer of a real dialog does.
+        // pool, as the answer of a real dialog does. The aid stops waiting for its pane at
+        // the `Started` message this answer produces, with the log's real state (see
+        // `App::log_msg`).
         self.log_msg(LogMsg::Chosen {
             window: wid,
             pane,
