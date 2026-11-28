@@ -214,13 +214,22 @@ fn dims(size: GridSize) -> Dims {
     }
 }
 
-/// The offset of a complete `ESC[3J` (the scrollback purge, `clear`'s third byte-pair) inside
-/// a log slice, or `None`. A purge split across the slice's start is already being parsed - the
-/// parser is a byte-stream state machine, so continuing it mid-sequence is safe, and the hook
-/// ran before its bytes advanced - and one split across the slice's end is found whole by the
-/// next slice.
-fn history_clear_at(window: &[u8]) -> Option<usize> {
-    window.windows(4).position(|w| w == b"\x1b[3J")
+/// Where a log slice next empties the scrollback, and how many bytes that takes: `ESC[3J`
+/// (`clear`'s third byte-pair, the purge) or `ESC c` (a reset, which purges the same history on
+/// top of everything else), or `None` when the slice holds neither. A purge split across the
+/// slice's start is already being parsed - the parser is a byte-stream state machine, so
+/// continuing it mid-sequence is safe, and the hook ran before its bytes advanced - and one split
+/// across the slice's end is found whole by the next slice.
+fn history_clear_at(window: &[u8]) -> Option<(usize, usize)> {
+    (0..window.len()).find_map(|p| {
+        if window[p..].starts_with(b"\x1b[3J") {
+            Some((p, 4))
+        } else if window[p..].starts_with(b"\x1bc") {
+            Some((p, 2))
+        } else {
+            None
+        }
+    })
 }
 
 /// Ids handed to [`crate::images`] for decoded-image accounting, one per terminal ever made.
@@ -368,18 +377,18 @@ impl Terminal {
             let mut rest = bytes;
             while !rest.is_empty() {
                 let window = &rest[..rest.len().min(slice_len)];
-                // A `clear` (`ESC[H ESC[2J ESC[3J`) scrolls the shown rows into history with
-                // ED 2, and `ESC[3J` then purges exactly those rows - in one slice, before the
-                // hook could write them. End the slice just short of the purge so they are
-                // logged first: the purge leaves `scrolled_lines` where it stands, so the
-                // watermark still counts the rows that come after it. `ESC c` also empties the
-                // screen, but by resetting the grid to the zero the seam re-anchors on, so its
-                // rows are dropped unlogged and marker-free.
+                // A purge must not wipe rows the hook has not written yet: end the slice just
+                // short of it so they are logged first. `ESC[3J` (`clear`'s third byte-pair) and
+                // `ESC c` (a reset) both empty the scrollback, and each leaves `scrolled_lines`
+                // where it stands (only a scroll moves that counter, `Grid::reset` keeps it), so
+                // the watermark still counts the rows that come after the purge. A reset wipes
+                // the shown rows too; those never entered history, so they stay out of the log,
+                // marker-free, as the design accepts.
                 let take = match history_clear_at(window) {
                     // The purge opens this slice: advance it alone, hook after.
-                    Some(0) => 4,
+                    Some((0, len)) => len,
                     // End the slice just short of the purge; the next one opens on it.
-                    Some(p) => p,
+                    Some((p, _)) => p,
                     None => window.len(),
                 };
                 self.count_advance();

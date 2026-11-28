@@ -19,6 +19,7 @@ use parking_lot::{Condvar, Mutex};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Weak};
 use std::thread;
@@ -28,6 +29,20 @@ use std::time::{Duration, Instant};
 /// this reaches zero.
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static RUNNERS: Condvar = Condvar::new();
+
+/// The next log's id: one per [`start_log`] that gets a writer, never reused. A pane's record
+/// of its running log and the writer's [`LogEnded`] carry the same id, so an older log's late
+/// report cannot end a newer one that chose the same file (see [`LogHandle::id`]).
+static NEXT_LOG_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The lock every test that runs a log writer takes, in this crate and in the app.
+/// [`wait_all_logs`] answers for *every* writer in the process, so two log tests running side
+/// by side cannot each wait for only their own: one test's live writer makes another's wait
+/// report false, and makes the wait that expects a live writer report true for the wrong
+/// reason. Production code never touches this; it is public, and not `#[cfg(test)]`, only so
+/// the app's tests reach this very lock through the crate they link.
+#[doc(hidden)]
+pub static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Why a log could not be started.
 #[derive(Debug)]
@@ -68,6 +83,10 @@ impl From<io::Error> for LogError {
 /// What a finished log reports.
 #[derive(Debug)]
 pub struct LogEnded {
+    /// This log's id, the one [`LogHandle::id`] carries: who a pane should let end its
+    /// current log and who is an old log's late report (two logs of one pane can name one
+    /// file, and a path alone cannot tell their ends apart).
+    pub id: u64,
     /// The file that was written.
     pub path: PathBuf,
     /// Why the writer stopped: `None` when the file got everything.
@@ -78,6 +97,9 @@ pub struct LogEnded {
 /// writer thread has flushed and closed the file.
 #[derive(Debug)]
 pub struct LogHandle {
+    /// This log's process-unique id: the started log's [`LogEnded`] carries the same one, so
+    /// a record of the running log can tell its own end from an older log's late report.
+    pub id: u64,
     path: PathBuf,
     done: Receiver<LogEnded>,
 }
@@ -85,8 +107,9 @@ pub struct LogHandle {
 impl LogHandle {
     /// Wait for this log's writer to end and report what it wrote.
     pub fn wait(self) -> LogEnded {
-        let Self { path, done } = self;
+        let Self { id, path, done } = self;
         done.recv().unwrap_or(LogEnded {
+            id,
             path,
             error: Some("the log writer stopped without reporting its end".into()),
         })
@@ -200,11 +223,26 @@ pub fn start_log(
     let colors = format.colors();
     let log_path = path.to_path_buf();
     // Count the writer before spawning it: wait_all_logs must never read zero just because the
-    // thread has not started running yet.
+    // thread has not started running yet. The id is dealt with the spawn: this log and only
+    // this log answers with it, from here to its `LogEnded`.
     *RUNNING.lock() += 1;
+    let id = NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed);
     let spawned = thread::Builder::new()
         .name("fbterm-log-writer".into())
-        .spawn(move || run_writer(weak, rx, file, log_path, colors, start, done_tx));
+        .spawn(move || {
+            run_writer(
+                weak,
+                rx,
+                file,
+                colors,
+                start,
+                Report {
+                    id,
+                    path: log_path,
+                    done: done_tx,
+                },
+            )
+        });
     if let Err(e) = spawned {
         let mut running = RUNNING.lock();
         *running -= 1;
@@ -214,6 +252,7 @@ pub fn start_log(
         return Err(LogError::Io(e));
     }
     Ok(LogHandle {
+        id,
         path: path.to_path_buf(),
         done: done_rx,
     })
@@ -239,6 +278,14 @@ fn seam_line(t: &Terminal) -> i64 {
     seam
 }
 
+/// The writer's end report: which log it is about (the id [`start_log`] dealt, the same one
+/// [`LogHandle::id`] carries), the file it wrote, and the channel its [`LogEnded`] goes to.
+struct Report {
+    id: u64,
+    path: PathBuf,
+    done: Sender<LogEnded>,
+}
+
 /// The `fbterm-log-writer` thread: the history below the seam, then every batch as it arrives,
 /// flushed each time so `tail -f` follows, until `Finish`, the channel closing or a write error
 /// (after which the pane carries on and later sends simply fail). The terminal is held weakly:
@@ -248,11 +295,11 @@ fn run_writer(
     term: Weak<Mutex<Terminal>>,
     rx: Receiver<Batch>,
     file: File,
-    path: PathBuf,
     colors: bool,
     start: BackfillStart,
-    done: Sender<LogEnded>,
+    report: Report,
 ) {
+    let Report { id, path, done } = report;
     let mut out = BufWriter::new(file);
     let mut error: Option<String> = None;
     backfill(
@@ -290,10 +337,9 @@ fn run_writer(
     *running -= 1;
     drop(running);
     RUNNERS.notify_all();
-    let _ = done.send(LogEnded { path, error });
+    let _ = done.send(LogEnded { id, path, error });
 }
 
-/// Stable lines `[oldest history line, seam)` written to `out`: `chunk` rows at a time, the
 /// The grid as [`start_log`]'s lock left it for the backfill: the seam, the oldest stable
 /// line below it, and the width the seam was computed at — all recorded in that one lock.
 /// A resize that runs in the gap between that lock and the backfill's own first lock
@@ -478,16 +524,18 @@ pub(crate) fn log_new_rows(t: &mut Terminal) {
     }
 }
 
-/// End this pane's log: write the rows that newly entered history, then the normal screen's
-/// rows down to and including the cursor's row — rows above it are history the hook already
-/// wrote (or that the backfill wrote), and rows below it hold nothing yet. This is the normal
-/// screen even while the alternate screen is up (the grid behind it, with the cursor where the
-/// alternate screen found it), exactly as an export reads it. The cursor row's own blank, and
-/// the blank lines held back waiting for content, stay out: a file ending in them would claim
-/// the screen held blank rows it does not show as content. A wrapped row cut mid-line simply
-/// ends the file where it ends; the reset a styled open line owed it was already written into
-/// the line by every earlier seal of the batch. Tell the writer to flush and close, drop the
-/// sink, and report whether this pane was logging at all.
+/// End this pane's log: write the rows that newly entered history, then the normal screen's rows
+/// from the watermark down to the cursor's row and on down through every row that line is still
+/// wrapped onto. The cursor's row is where the screen ends, not where the cursor's line ends: a
+/// row that soft-wraps carries the rest of its line onto the rows below, so the flush follows the
+/// wrap flags down, staying inside the screen (its rows are all the grid holds). Rows above the
+/// cursor are history the hook already wrote (or that the backfill wrote), and below the cursor's
+/// line there is nothing yet. This is the normal screen even while the alternate screen is up (the
+/// grid behind it, with the cursor where the alternate screen found it), exactly as an export
+/// reads it. The blank a wrapped line ends with, and the blank lines held back waiting for
+/// content, stay out: a file ending in them would claim the screen held blank rows it does not
+/// show as content, and with colors the reset an open line owes is written at its end. Tell the
+/// writer to flush and close, drop the sink, and report whether this pane was logging at all.
 pub(crate) fn stop(t: &mut Terminal) -> bool {
     log_new_rows(t);
     let Some(mut sink) = t.log.take() else {
@@ -496,7 +544,12 @@ pub(crate) fn stop(t: &mut Terminal) -> bool {
     let mut buf = String::new();
     {
         let g = export::normal_grid(t);
-        let end = g.scrolled_lines() + i64::from(g.cursor.point.line.0) + 1;
+        let scrolled = g.scrolled_lines();
+        let bottom = scrolled + g.screen_lines() as i64;
+        let mut end = scrolled + i64::from(g.cursor.point.line.0) + 1;
+        while end < bottom && g.wraps(Line((end - scrolled - 1) as i32)) {
+            end += 1;
+        }
         if end > sink.watermark {
             let mut reader = RowReader::new();
             let skipped = export::write_stable_rows(
@@ -513,6 +566,11 @@ pub(crate) fn stop(t: &mut Terminal) -> bool {
             }
         }
     }
+    // Close a line the flush left half-written: `finish` writes the open line with its trailing
+    // blanks trimmed, its closing reset, and its newline, and drops the blank lines it was
+    // holding back. Nothing is open when the flush stopped at an unwrapped row, which is every
+    // row a wrapped line ends on, so this is only the last row a screenful of wraps ends on.
+    sink.lines.finish(&mut buf);
     let _ = sink.tx.send(Batch::Text(buf));
     let _ = sink.tx.send(Batch::Finish);
     true
@@ -577,6 +635,7 @@ mod tests {
 
     #[test]
     fn backfill_writes_history_then_live_lines_in_order() {
+        let _guard = LOG_TEST_LOCK.lock();
         let t = term(20, 3, 1000, b"a1\r\na2\r\na3\r\na4\r\na5");
         let path = tmp("order.txt");
         let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
@@ -603,6 +662,7 @@ mod tests {
     /// name); a log backfill reads the same blocks and must do the same.
     #[test]
     fn the_backfill_drops_the_history_read_cache() {
+        let _guard = LOG_TEST_LOCK.lock();
         let t = term(20, 3, 1000, b"c1\r\nc2\r\nc3\r\nc4");
         let path = tmp("cache.txt");
         let before = t.lock().cache_drops;
@@ -624,6 +684,7 @@ mod tests {
 
     #[test]
     fn gzip_names_are_refused() {
+        let _guard = LOG_TEST_LOCK.lock();
         let t = term(20, 3, 1000, b"");
         let path = tmp("x.txt.gz");
         let err = start_log(&t, &path, ExportFormat::PlainGz);
@@ -636,6 +697,7 @@ mod tests {
 
     #[test]
     fn zero_scrollback_is_refused() {
+        let _guard = LOG_TEST_LOCK.lock();
         let t = term(20, 3, 0, b"");
         let path = tmp("z.txt");
         // The save dialog created the file before this call; the refusal happens before the
@@ -660,6 +722,7 @@ mod tests {
 
     #[test]
     fn a_second_log_on_the_same_terminal_is_refused() {
+        let _guard = LOG_TEST_LOCK.lock();
         let t = term(20, 3, 1000, b"one\r\ntwo");
         let first = tmp("first.txt");
         let second = tmp("second.txt");
@@ -690,6 +753,7 @@ mod tests {
 
     #[test]
     fn a_refused_start_does_not_touch_the_running_logs_file() {
+        let _guard = LOG_TEST_LOCK.lock();
         // A second start on the pane that already logs to the same path must be refused
         // before the file is opened. The running log has written nothing this far (nothing
         // was fed since it started), so only the refused call's open could lose "keep me".
@@ -719,6 +783,7 @@ mod tests {
 
     #[test]
     fn seam_starts_a_logical_line() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 10 columns: one 25-character line soft-wraps onto three rows. A newline first scrolls
         // its first row into history, so the wrapped line straddles the history/screen boundary
         // when the log starts: the seam must move back to where the line starts, so the file
@@ -747,6 +812,7 @@ mod tests {
 
     #[test]
     fn blank_lines_before_the_seam_are_logged() {
+        let _guard = LOG_TEST_LOCK.lock();
         // "a", two blank lines, then "b": the three history rows all sit below the seam
         // (the blank rows scrolled in before "b" became the live row). The backfill trims
         // them as trailing blanks of its own run, but the seam is a cut mid-log: the blanks
@@ -775,6 +841,7 @@ mod tests {
     /// colors must close before the not-logged marker, and nothing may leave an SGR open.
     #[test]
     fn the_resized_backfill_closes_the_open_line_colors() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 10 columns: a red line wraps ("ab" is its plain continuation), and the newlines
         // scroll both rows into history: the seam sits behind them, the first chunk formats
         // the red row and leaves the line open, and the hook then reflows the grid to 12.
@@ -832,6 +899,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_write_error_ends_the_log_with_its_message() {
+        let _guard = LOG_TEST_LOCK.lock();
         // A device that answers every write with an error: Linux has /dev/full (no space
         // left); macOS refuses writes to /dev/urandom. Windows has no portable way to make an
         // already-open log file start failing mid-run, so the writer error path is tested on
@@ -871,6 +939,7 @@ mod tests {
 
     #[test]
     fn wait_all_logs_returns_once_writers_end() {
+        let _guard = LOG_TEST_LOCK.lock();
         let t = term(20, 3, 1000, b"w1\r\nw2\r\nw3\r\nw4");
         let path = tmp("wait.txt");
         let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
@@ -910,6 +979,7 @@ mod tests {
     /// blanks the stop drops as trailing.
     #[test]
     fn a_burst_larger_than_scrollback_loses_nothing() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 20 columns, 1 row, 50 lines of scrollback: 750 bytes of "1" lines make 15 slices of
         // 16 lines each, 250 bytes of `ESC[40S` make 5 more of 10 scrolls each.
         let t = term(20, 1, 50, b"");
@@ -957,6 +1027,7 @@ mod tests {
     /// stitched back into the one line it is.
     #[test]
     fn a_wrapped_line_split_across_feeds_is_one_line() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 20 columns, 3 rows, 2 scrollback lines: the 24-character line wraps onto a second
         // row; the first newline ends that row and the second scrolls the wrap's head into
         // history (one hook pass), and the third scrolls its tail in too (the next hook pass),
@@ -990,6 +1061,7 @@ mod tests {
     /// ends. A batch that built its own formatter would have closed the red at the cut.
     #[test]
     fn ansi_colors_continue_across_batches() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 20 columns, 3 rows, 2 of scrollback: 26 red characters with no reset soft-wrap onto
         // a second row. The first newline moves onto the bottom row, the second scrolls the
         // head out (that batch holds the open line and sends nothing), the third scrolls the
@@ -1028,6 +1100,7 @@ mod tests {
     /// as live output: the whole held release is logged, oldest line first.
     #[test]
     fn a_held_release_is_logged_in_full() {
+        let _guard = LOG_TEST_LOCK.lock();
         let mut t = Terminal::new(
             GridSize {
                 cols: 20,
@@ -1090,6 +1163,7 @@ mod tests {
     /// file reads as one session that changed width, not as two logs.
     #[test]
     fn resize_carries_on_after_the_new_width() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 12 columns, 3 rows: "aaaaaaaaaaaa bb" wraps onto a second row, so the hook is mid-way
         // through that line (its head scrolled into history) when the pane widens to 20 and
         // "after" is typed. The cut ends the old-width head; from the new seam the reflowed
@@ -1119,6 +1193,7 @@ mod tests {
     /// shell history, and it never enters the log: only rows of the normal screen do.
     #[test]
     fn alternate_screen_output_is_not_logged() {
+        let _guard = LOG_TEST_LOCK.lock();
         // Four normal rows, so one stands in history (logged at once) while three stay on
         // screen (logged by the stop flush once the pane leaves the alternate screen again).
         // The alternate program fills five alternate rows: were the hook to log from the wrong
@@ -1153,6 +1228,7 @@ mod tests {
     /// nothing yet, and above it the rows are already history or were sent while live.
     #[test]
     fn stop_writes_the_screen_down_to_the_cursor() {
+        let _guard = LOG_TEST_LOCK.lock();
         let t = term(20, 5, 50, b"in history\r\n");
         let path = tmp("flush.txt");
         let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
@@ -1175,11 +1251,78 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// The stop's flush ends at the cursor's row because that is where the screen ends, not
+    /// because that is where the cursor's line ends: a cursor row that soft-wraps carries the
+    /// rest of its line onto the rows under it, and the batch the stop formatted was left with
+    /// that line open. The stop follows the wrap down and closes the line, so the file holds it
+    /// whole.
+    #[test]
+    fn stop_keeps_the_wrapped_line_under_the_cursor() {
+        let _guard = LOG_TEST_LOCK.lock();
+        // 10 columns: "$ 0123456789abc" is 15 characters, so its head fills the cursor's row and
+        // "89abc" lands on the row under it; `ESC[A` then puts the cursor back on the head row,
+        // where the log stops.
+        let t = term(10, 3, 1000, b"first\r\n");
+        let path = tmp("wrapped-cursor.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        t.lock().feed(b"$ 0123456789abc\x1b[A");
+        assert!(t.lock().stop_log(), "the wrapped-line pane was not logging");
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the wrapped-line log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "first\n$ 0123456789abc\n",
+            "WRAPFLUSH: the line under the cursor's row must reach the file whole: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The alternate screen changes nothing about that flush: the very same wrapped line on the
+    /// normal screen, with a program holding the alternate screen up when the log stops, is
+    /// followed down to its last row, and the program's own rows stay out of the file.
+    #[test]
+    fn the_alternate_screen_stop_follows_the_wrapped_cursor_line() {
+        let _guard = LOG_TEST_LOCK.lock();
+        // 10 columns and the same wrapped line as the test above; `ESC[?1049h` then takes the
+        // screen and never comes back down, so the stop runs with the alternate grid shown.
+        let t = term(10, 3, 1000, b"first\r\n");
+        let path = tmp("wrapped-cursor-alt.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        t.lock().feed(b"$ 0123456789abc\x1b[A");
+        t.lock().feed(b"\x1b[?1049hEDITOR\r\n");
+        assert!(
+            t.lock().stop_log(),
+            "the alt wrapped-line pane was not logging"
+        );
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the alt wrapped-line log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "first\n$ 0123456789abc\n",
+            "ALTWRAPFLUSH: the stop behind the alternate screen must follow the same wrap: \
+             {got:?}"
+        );
+        assert!(
+            !got.contains("EDITOR"),
+            "alternate screen text must never reach the log: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// A pane closed while its log is still live must not leave a half-written file behind:
     /// dropping the terminal stops the log, which writes the screen and tells the writer to
     /// close. The file ends in the complete state [`LogHandle::wait`] reports.
     #[test]
     fn dropping_the_terminal_finishes_the_log() {
+        let _guard = LOG_TEST_LOCK.lock();
         let t = term(20, 5, 50, b"");
         let path = tmp("dropped.txt");
         let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
@@ -1204,6 +1347,7 @@ mod tests {
     /// into the terminal must neither resurrect it nor dangle.
     #[test]
     fn dropping_the_terminal_on_the_writer_thread_still_finishes_the_log() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 3 rows: h1 and h2 stand in history below the seam, h3, h4 and "cur" are screen rows.
         // The hook releases the terminal after the pair's first chunk: h1 is written, h2 gets
         // named in a marker, and the screen rows arrive as batches queued from this thread.
@@ -1283,6 +1427,7 @@ mod tests {
     /// really ran: one per feed with no log, and exactly the slices the bound defines with one.
     #[test]
     fn feed_without_a_log_parses_in_one_slice() {
+        let _guard = LOG_TEST_LOCK.lock();
         let mut t = Terminal::new(
             GridSize {
                 cols: 20,
@@ -1352,6 +1497,7 @@ mod tests {
     /// alternate screen found it — the grid behind the shown one, not the shown one itself.
     #[test]
     fn stop_with_the_alternate_screen_up_writes_the_normal_screen() {
+        let _guard = LOG_TEST_LOCK.lock();
         // An editor takes the screen while the log runs and never comes back down: the pane
         // closes with the alternate grid shown, its EDITOR text nowhere in the shell's file.
         let t = term(20, 5, 200, b"ls output\r\n$ ");
@@ -1384,6 +1530,7 @@ mod tests {
     /// between the halves without even a marker.
     #[test]
     fn resize_of_rows_and_columns_together_loses_nothing() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 20x6 with five rows and a prompt on the bottom line; the pane goes to 18x3 and then
         // an "after" is typed at the prompt. One resize at 18 columns silently dropped r1..r3 —
         // that file used to read "r4\nr5\n$ after\n", three rows gone without a marker.
@@ -1414,6 +1561,7 @@ mod tests {
     /// alone, so the watermark still counts the rows that come after — loses nothing.
     #[test]
     fn clear_screen_and_history_keeps_what_was_on_screen() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 100 scrollback over 5 rows makes this pane's slice 20 bytes: the whole 11-byte
         // clear fits in one window, which is exactly where the one-advance bug lived.
         let t = term(20, 5, 100, b"");
@@ -1441,6 +1589,40 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A reset (`ESC c`) purges the scrollback exactly as `ESC[3J` does, so a slice that scrolled
+    /// rows into history and then reached the reset lost them unseen, under a marker line. The
+    /// slice ends just short of the reset, as it ends just short of the purge; the reset leaves
+    /// the grid's `scrolled_lines` where it stood, so the rows that come after it are logged as
+    /// usual and nothing needs a marker.
+    #[test]
+    fn a_reset_keeps_rows_scrolled_before_it() {
+        let _guard = LOG_TEST_LOCK.lock();
+        // 100 lines of scrollback over 3 rows makes this pane's slice 33 bytes, so the whole
+        // 21-byte feed is one slice: four lines scroll "a1" and "a2" into history, the reset
+        // wipes the history and the screen, and "b1" follows it.
+        let t = term(20, 3, 100, b"");
+        let path = tmp("reset.txt");
+        let h = start_log(&t, &path, ExportFormat::Plain).unwrap();
+        t.lock().feed(b"a1\r\na2\r\na3\r\na4\r\n\x1bcb1\r\n");
+        assert!(t.lock().stop_log(), "the reset pane was not logging");
+        let ended = h.wait();
+        assert_eq!(
+            ended.error, None,
+            "the reset log stopped early with: {:?}",
+            ended.error
+        );
+        let got = read(&path);
+        assert_eq!(
+            got, "a1\na2\nb1\n",
+            "RISHOOK: the rows a reset purged must have been logged before it: {got:?}"
+        );
+        assert!(
+            !got.contains("[fbterm:"),
+            "RISHOOKMARK: the reset lost no row unseen, so no marker belongs: {got:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// `start_log` records the seam in its install lock; the writer thread reaches the grid a
     /// moment later. A resize that runs in that gap reflows exactly the rows below the seam —
     /// merging wrapped ones and lifting the history's oldest line — before anyone has logged
@@ -1451,6 +1633,7 @@ mod tests {
     /// is: the marker names the rows, whatever their count.
     #[test]
     fn a_resize_before_the_backfill_starts_is_not_silent() {
+        let _guard = LOG_TEST_LOCK.lock();
         // 10 columns, 6 rows: "r3abcdefghijklm" wraps onto a second row, and after the last
         // newline r1 stands in the history below the seam. The new before-first-lock hook
         // resizes the pane to 30x3 — columns and rows at once — before the run has locked
