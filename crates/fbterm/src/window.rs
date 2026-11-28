@@ -2209,7 +2209,7 @@ fn tab_button<'a>(
         inner = inner.push(dot(t.warning));
     }
     // A pane of this tab is writing its log: the file icon, its tip naming the files. Like
-    // the close button below it, it goes on a tab shrunk below the usual minimum.
+    // the close button below it, it is left out on a tab shrunk below the usual minimum.
     if logging && width >= TAB_MIN_WIDTH {
         let cell = icon(ICON_LOG, 12.0, t.text_muted);
         inner = match crate::output_log::tab_log_lines(&tab.panes, bar.logs) {

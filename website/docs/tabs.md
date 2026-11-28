@@ -77,7 +77,7 @@ Logging needs scrollback above 0: the lines are taken from the pane's history. S
 
 Logs are not restored when fbterm restarts: after a restart, start them again. Quitting stops every running log and waits up to 2 seconds for the files to be written out.
 
-A tab with a logging pane shows a small file icon before its name, in the tab bar and in the [left column](#tabs-on-the-left). Hover the icon or the row, and the tooltip names the files, one line per logging pane. Nothing a program prints can start, stop or redirect a log: only the menu, the palette, the tab's icon and Settings (through the scrollback setting) touch it.
+A tab with a logging pane shows a small file icon before its name, in the tab bar (except on a tab squeezed below its usual width) and in the [left column](#tabs-on-the-left). Hover the icon, and the tooltip names the files, one line per logging pane. Nothing a program prints can start, stop or redirect a log: only the menu, the palette, a shortcut you assign and Settings (through the scrollback setting) touch it.
 
 ### Limits
 
@@ -88,6 +88,7 @@ In normal use every line reaches the file. In these rare cases a line `[fbterm: 
 - A burst larger than the scrollback inside one synchronized update, which enters history in one step.
 - A terminal reset (`reset`) drops the screen without logging it, without a marker line.
 - A resize right after logging starts may mark some of the history the writer had not reached as not logged.
+- Closing a pane right after logging starts can leave its oldest history lines unwritten, without a marker line.
 - Changing the width can write a long wrapped line twice, or write again the rows a resize brings back from history.
 
 ## The Welcome tab
