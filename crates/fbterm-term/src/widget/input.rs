@@ -33,25 +33,84 @@ pub struct Context<'a> {
 }
 
 /// What the widget should do after handling an event.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Effect {
     pub redraw: bool,
     pub capture: bool,
+    /// Draw again at this instant (an edge-scroll step wants the next one: see [`Edge`]). The
+    /// widget asks for it through `Shell::request_redraw_at`, which keeps whatever request is
+    /// already pending - so a redraw wanted now stays now.
+    pub redraw_at: Option<Instant>,
 }
 
 impl Effect {
     const NONE: Self = Self {
         redraw: false,
         capture: false,
+        redraw_at: None,
     };
     const CAPTURE: Self = Self {
         redraw: false,
         capture: true,
+        redraw_at: None,
     };
     const REDRAW: Self = Self {
         redraw: true,
         capture: true,
+        redraw_at: None,
     };
+}
+
+/// How long an edge-scroll step waits for the next one. Nothing else wakes a pane whose pointer is
+/// held over the edge without moving, so this interval is the cadence the drag scrolls at.
+const EDGE_SCROLL_TICK: Duration = Duration::from_millis(50);
+
+/// Which edge of the pane a held selection drag is past, and how far the pointer is beyond it
+/// (logical pixels). While one is set the history scrolls under the pointer - a step every
+/// [`EDGE_SCROLL_TICK`], bigger the farther out the pointer is (see [`edge_scroll_lines`]) - and
+/// the terminal holds the view still so the rows under the selection do not move (see
+/// [`Terminal::set_hold_view`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Edge {
+    Top { distance: f32 },
+    Bottom { distance: f32 },
+}
+
+impl Edge {
+    fn is_top(&self) -> bool {
+        matches!(self, Self::Top { .. })
+    }
+
+    fn distance(&self) -> f32 {
+        match self {
+            Self::Top { distance } | Self::Bottom { distance } => *distance,
+        }
+    }
+}
+
+/// The edge `pos` (relative to the pane) is dragged past, if it is past one at all.
+fn edge_at(bounds: Rectangle, pos: iced::Point) -> Option<Edge> {
+    if pos.y < 0.0 {
+        Some(Edge::Top { distance: -pos.y })
+    } else if pos.y > bounds.height {
+        Some(Edge::Bottom {
+            distance: pos.y - bounds.height,
+        })
+    } else {
+        None
+    }
+}
+
+/// Lines one edge-scroll step moves: one for getting past the edge at all, one more for each
+/// whole cell height of `distance`, and never more than ten - however far out the pointer goes, a
+/// step must stay far short of a screenful. `distance` of nought (at the edge) or less (inside the
+/// pane) scrolls nothing.
+fn edge_scroll_lines(distance: f32, cell_height: f32) -> usize {
+    if distance <= 0.0 {
+        return 0;
+    }
+    let steps = 1.0 + (distance / cell_height.max(1.0)).floor();
+    (steps as i64).clamp(1, 10) as usize
 }
 
 #[derive(Default)]
@@ -61,6 +120,9 @@ pub struct InputState {
     hover_cell: Option<Point>,
     /// Local selection drag in progress: its anchor and whether the mouse moved yet.
     drag: Option<(Point, bool)>,
+    /// A selection drag held past the pane's top or bottom edge: the history scrolls under it
+    /// while the view is held still (see [`Edge`]).
+    edge: Option<Edge>,
     /// Button held while it is being reported to the program (mouse mode).
     reported: Option<(MouseButton, (u16, u16))>,
     last_click: Option<(Instant, Point, u8)>,
@@ -237,7 +299,7 @@ impl InputState {
                 self.modifiers = *m;
                 Effect {
                     redraw: was != self.link_armed(),
-                    capture: false,
+                    ..Effect::NONE
                 }
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
@@ -326,12 +388,15 @@ impl InputState {
             Event::Mouse(mouse::Event::CursorMoved { .. }) => self.moved(ctx, out),
             Event::Mouse(mouse::Event::CursorLeft) => {
                 self.hover_cell = None;
+                // The pointer left the pane: whatever edge it was over, nothing scrolls to now.
+                self.edge = None;
                 Effect {
                     redraw: self.hover.take().is_some(),
-                    capture: false,
+                    ..Effect::NONE
                 }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => self.wheel(ctx, *delta, out),
+            Event::Window(iced::window::Event::RedrawRequested(_)) => self.edge_scroll(ctx),
             _ => Effect::NONE,
         }
     }
@@ -433,6 +498,11 @@ impl InputState {
             }
         }
         if self.reporting(mode) {
+            // The program has the mouse: it paints the alternate screen and scrolls itself, so the
+            // view has nothing to hold still and no drag to scroll by an edge.
+            self.drag = None;
+            self.edge = None;
+            term.set_hold_view(false);
             let b = match button {
                 mouse::Button::Left => MouseButton::Left,
                 mouse::Button::Middle => MouseButton::Middle,
@@ -456,6 +526,7 @@ impl InputState {
         };
         self.last_click = Some((now, point, count));
         self.drag = None;
+        self.edge = None;
         match count {
             1 if self.modifiers.shift() && term.selection().is_some() => {
                 // Keep the end farther from the click fixed and move the other one.
@@ -490,6 +561,10 @@ impl InputState {
                 term.set_selection(Some(sel));
             }
         }
+        // A selection drag holds its view against new output while it is held (see [`Edge`],
+        // [`Terminal::set_hold_view`]). The alternate screen has no scrollback to hold still, so a
+        // press there never pins anything.
+        term.set_hold_view(self.drag.is_some() && !mode.contains(TermMode::ALT_SCREEN));
         Effect::REDRAW
     }
 
@@ -506,6 +581,9 @@ impl InputState {
         out: &mut Vec<TerminalOutput>,
     ) -> Effect {
         self.drag = None;
+        self.edge = None;
+        // A right-click ends the drag the left button was holding: nothing keeps the view pinned.
+        term.set_hold_view(false);
         let text = term
             .selection()
             .map(|s| s.text(term))
@@ -529,6 +607,9 @@ impl InputState {
         button: mouse::Button,
         out: &mut Vec<TerminalOutput>,
     ) -> Effect {
+        // The drag is over: the view follows output again, and no edge tick is owed.
+        self.edge = None;
+        ctx.term.lock().set_hold_view(false);
         if let Some((b, cell)) = self.reported.take() {
             let mode = ctx.term.lock().mode();
             let at = ctx
@@ -564,6 +645,26 @@ impl InputState {
             return Effect::CAPTURE;
         }
         if let Some((anchor, started)) = self.drag {
+            // Decide the edge before the "nothing moved" return: the press cell is clamped to the
+            // first row, so a press at the pane's top and a drag straight above it have the same
+            // point, and that drag must still scroll (see [`Edge`]).
+            let mode = ctx.term.lock().mode();
+            let edge = if self.reporting(mode) || mode.contains(TermMode::ALT_SCREEN) {
+                None
+            } else {
+                edge_at(ctx.bounds, pos)
+            };
+            let edge_new =
+                edge.is_some() && self.edge.map(|e| e.is_top()) != edge.map(|e| e.is_top());
+            self.edge = edge;
+            if edge_new {
+                // Draw the extension at once and start the tick chain: with the pointer held over
+                // the edge no further event arrives to drive it.
+                return Effect {
+                    redraw_at: Some(Instant::now()),
+                    ..Effect::REDRAW
+                };
+            }
             let mut term = ctx.term.lock();
             let point = point_in(term.term().grid(), pos, ctx.grid);
             if !started && point == anchor {
@@ -580,13 +681,70 @@ impl InputState {
         self.update_hover(ctx, pos)
     }
 
+    /// One step of an edge drag (see [`Edge`]): scroll the history under the pointer held over the
+    /// edge, reach the selection to the row that edge now shows at the pointer's column, and ask
+    /// for the next step while the view still moves. At the oldest line nothing moves, nothing more
+    /// is asked for, and the loop ends there. Call with no lock held.
+    fn edge_scroll(&mut self, ctx: &Context<'_>) -> Effect {
+        let Some(((anchor, _), edge)) = self.drag.zip(self.edge) else {
+            return Effect::NONE;
+        };
+        let Some(abs) = ctx.cursor.position() else {
+            return Effect::NONE;
+        };
+        let pos = abs - ctx.bounds.position();
+        let mut term = ctx.term.lock();
+        let mode = term.mode();
+        if self.reporting(mode) || mode.contains(TermMode::ALT_SCREEN) {
+            // A program holding the mouse scrolls itself, and the alternate screen has no
+            // scrollback to hold still against: let the view follow output again, and stop.
+            term.set_hold_view(false);
+            self.edge = None;
+            return Effect::NONE;
+        }
+        let lines = edge_scroll_lines(edge.distance(), ctx.grid.cell_height);
+        let before = term.term().grid().display_offset();
+        term.scroll(if edge.is_top() {
+            lines as i32
+        } else {
+            -(lines as i32)
+        });
+        let offset = term.term().grid().display_offset();
+        // The row the dragged edge now shows, at the pointer's column: a position outside the pane
+        // clamps to the first row when it is above and to the last when it is below (see
+        // `pixel_to_cell`).
+        let y = if edge.is_top() {
+            -1.0
+        } else {
+            ctx.bounds.height
+        };
+        let edge_point = point_in(term.term().grid(), iced::Point::new(pos.x, y), ctx.grid);
+        let mut sel = Selection::start(anchor);
+        sel.update(edge_point);
+        term.set_selection(Some(sel));
+        let advanced = if edge.is_top() {
+            offset > before
+        } else {
+            offset < before
+        };
+        drop(term);
+        if !advanced {
+            return Effect::NONE;
+        }
+        Effect {
+            redraw: true,
+            redraw_at: Some(Instant::now() + EDGE_SCROLL_TICK),
+            ..Effect::NONE
+        }
+    }
+
     /// Track the OSC 8 hyperlink under the pointer.
     fn update_hover(&mut self, ctx: &Context<'_>, pos: iced::Point) -> Effect {
         if !ctx.cursor.is_over(ctx.bounds) {
             self.hover_cell = None;
             return Effect {
                 redraw: self.hover.take().is_some(),
-                capture: false,
+                ..Effect::NONE
             };
         }
         let term = ctx.term.lock();
@@ -601,7 +759,7 @@ impl InputState {
             self.hover = link;
             return Effect {
                 redraw: true,
-                capture: false,
+                ..Effect::NONE
             };
         }
         Effect::NONE
@@ -661,6 +819,7 @@ impl InputState {
 mod tests {
     use super::*;
     use crate::encode_key;
+    use feathercritty::index::Line;
 
     #[test]
     fn reset_forgets_terminal_state_but_keeps_modifiers() {
@@ -836,6 +995,89 @@ mod tests {
 
     fn right_press() -> Event {
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+    }
+
+    fn left_press() -> Event {
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+    }
+
+    fn left_release() -> Event {
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+    }
+
+    fn move_to(at: iced::Point) -> Event {
+        Event::Mouse(mouse::Event::CursorMoved { position: at })
+    }
+
+    /// A frame, as iced delivers it when a widget asked for one (`shell.request_redraw_at`).
+    fn frame() -> Event {
+        Event::Window(iced::window::Event::RedrawRequested(Instant::now()))
+    }
+
+    /// A point inside the pane, in the middle of column 0 of screen `row`.
+    fn cell(row: f32) -> iced::Point {
+        iced::Point::new(14.0, 20.0 + (row + 0.5) * 16.0)
+    }
+
+    /// A point `cells` cell heights above the pane's top edge, in column 5.
+    fn above(cells: f32) -> iced::Point {
+        iced::Point::new(10.0 + 5.0 * 8.0 + 4.0, 20.0 - cells * 16.0)
+    }
+
+    /// A point `cells` cell heights below the pane's bottom edge, in column 2.
+    fn below(cells: f32) -> iced::Point {
+        iced::Point::new(10.0 + 2.0 * 8.0 + 4.0, 20.0 + 24.0 * 16.0 + cells * 16.0)
+    }
+
+    /// A pointer over the pane at (10, 20), feeding events to one terminal's input state and
+    /// reading back what the pane shows: a drag is a sequence of events at different points.
+    struct Drag<'a> {
+        term: &'a SharedTerminal,
+        st: InputState,
+        clip: TestClipboard,
+    }
+
+    impl<'a> Drag<'a> {
+        fn new(term: &'a SharedTerminal) -> Self {
+            Self {
+                term,
+                st: InputState::default(),
+                clip: TestClipboard::default(),
+            }
+        }
+
+        /// One event with the pointer at `at`, as the widget answers it. Nothing a selection
+        /// drag does reaches the program, so the answer is only the effect.
+        fn at(&mut self, at: iced::Point, event: &Event) -> Effect {
+            let mut out = Vec::new();
+            let effect = self.st.handle(
+                &ctx_at(self.term, at, RightClick::CopyOrMenu),
+                event,
+                &mut self.clip,
+                &mut out,
+            );
+            assert!(out.is_empty(), "selecting writes nothing to the program");
+            effect
+        }
+
+        /// Lines the display is scrolled back from the bottom.
+        fn offset(&self) -> usize {
+            offset(&self.term.lock())
+        }
+
+        /// Whether the pane holds its view against new output (see `Terminal::set_hold_view`).
+        fn holds(&self) -> bool {
+            self.term.lock().hold_view()
+        }
+
+        /// First and last selected grid points.
+        fn selection(&self) -> (Point, Point) {
+            self.term
+                .lock()
+                .selection()
+                .expect("the drag is still selecting")
+                .bounds()
+        }
     }
 
     fn select_first_word(term: &SharedTerminal) {
@@ -1253,5 +1495,244 @@ mod tests {
         st.handle(&ctx, &mods, &mut clip, &mut out);
         st.handle(&ctx, &press, &mut clip, &mut out);
         st.handle(&ctx, &moved, &mut clip, &mut out);
+    }
+
+    /// How far a drag past an edge scrolls: one line for going past it at all, one more per cell
+    /// height of distance, and never a screenful in a step (see `edge_scroll_lines`).
+    #[test]
+    fn edge_scroll_lines_grow_with_distance() {
+        assert_eq!(edge_scroll_lines(0.0, 16.0), 0, "at the edge: no scroll");
+        assert_eq!(
+            edge_scroll_lines(-20.0, 16.0),
+            0,
+            "inside the pane: no scroll"
+        );
+        assert_eq!(
+            edge_scroll_lines(4.0, 16.0),
+            1,
+            "a few pixels past the edge is one line"
+        );
+        assert_eq!(
+            edge_scroll_lines(16.0, 16.0),
+            2,
+            "one cell height past the edge is two lines"
+        );
+        assert_eq!(
+            edge_scroll_lines(2.5 * 16.0, 16.0),
+            3,
+            "two and a half cell heights past the edge is three lines"
+        );
+        assert_eq!(
+            edge_scroll_lines(1e9, 16.0),
+            10,
+            "however far out the pointer goes, a step is at most ten lines"
+        );
+    }
+
+    #[test]
+    fn dragging_above_the_pane_scrolls_history_and_extends_the_selection() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        d.at(cell(10.0), &left_press());
+        assert_eq!(d.offset(), 0, "pressing inside the pane scrolls nothing");
+        let at = above(2.0);
+        d.at(at, &move_to(at));
+        let effect = d.at(at, &frame());
+        assert_eq!(
+            d.offset(),
+            3,
+            "a pointer two cells above the pane's top shows three more history lines"
+        );
+        assert_eq!(
+            d.selection().0,
+            Point::new(Line(-3), Column(5)),
+            "the selection's first line is the history line the pane's top edge now shows, at the pointer's column"
+        );
+        assert!(
+            effect.redraw_at.is_some(),
+            "still held past the top edge: the next step is asked for"
+        );
+    }
+
+    #[test]
+    fn dragging_below_the_pane_scrolls_back_towards_the_bottom() {
+        let mut t = filled(24);
+        t.scroll(10);
+        let term = shared(t);
+        let mut d = Drag::new(&term);
+        d.at(cell(3.0), &left_press());
+        let at = below(1.0);
+        d.at(at, &move_to(at));
+        let effect = d.at(at, &frame());
+        assert_eq!(
+            d.offset(),
+            8,
+            "a pointer one cell below the pane's bottom gives back two of the ten scrolled lines"
+        );
+        assert_eq!(
+            d.selection().1,
+            Point::new(Line(15), Column(2)),
+            "the selection's last line is the row the pane's bottom edge shows, at the pointer's column"
+        );
+        assert!(
+            effect.redraw_at.is_some(),
+            "still held past the bottom edge: the next step is asked for"
+        );
+    }
+
+    #[test]
+    fn releasing_stops_edge_scrolling() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        d.at(cell(10.0), &left_press());
+        assert!(
+            d.holds(),
+            "a selection drag holds the view against new output"
+        );
+        let at = above(2.0);
+        d.at(at, &move_to(at));
+        d.at(at, &frame());
+        let scrolled = d.offset();
+        assert!(
+            scrolled > 0,
+            "the drag scrolled the history before it let go"
+        );
+        d.at(at, &left_release());
+        let effect = d.at(at, &frame());
+        assert_eq!(
+            d.offset(),
+            scrolled,
+            "a frame after the release moves the view nowhere"
+        );
+        assert_eq!(
+            effect,
+            Effect::NONE,
+            "and asks for no redraw: with the button let go there is no edge to scroll to"
+        );
+        assert!(!d.holds(), "and the view follows output again");
+    }
+
+    #[test]
+    fn edge_scroll_stops_at_the_oldest_line() {
+        // A 40x24 pane whose scrollback holds exactly two lines.
+        let size = GridSize {
+            cols: 40,
+            rows: 24,
+            cell_width: 8.0,
+            cell_height: 16.0,
+            scale: 1.0,
+        };
+        let mut t = Terminal::new(size, 2);
+        for i in 0..200 {
+            t.feed(format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(t.history_len(), 2, "the pane holds two history lines");
+        let term = shared(t);
+        let mut d = Drag::new(&term);
+        d.at(cell(10.0), &left_press());
+        let at = above(2.0);
+        d.at(at, &move_to(at));
+        // The pointer is far enough out to want three lines, but only two exist.
+        let effect = d.at(at, &frame());
+        assert_eq!(
+            d.offset(),
+            2,
+            "the drag scrolled to the oldest line the pane holds, and no further"
+        );
+        assert!(
+            effect.redraw_at.is_some(),
+            "the view moved, so one more step is asked for"
+        );
+        let stuck = d.at(at, &frame());
+        assert_eq!(
+            stuck,
+            Effect::NONE,
+            "the step that cannot move anything asks for no further redraw: the loop ends at the top of the history"
+        );
+    }
+
+    #[test]
+    fn mouse_reporting_drags_never_edge_scroll() {
+        // A program asked for the mouse from the start: it paints the alternate screen and scrolls
+        // itself, so its press is reported, its drags are reported, and the pane neither scrolls
+        // nor holds its view.
+        let mut t = filled(24);
+        t.feed(b"\x1b[?1000h\x1b[?1003h\x1b[?1006h");
+        let term = shared(t);
+        let mut st = InputState::default();
+        let mut clip = TestClipboard::default();
+        let mut out = Vec::new();
+        let inside = cell(10.0);
+        let press = st.handle(
+            &ctx_at(&term, inside, RightClick::CopyOrMenu),
+            &left_press(),
+            &mut clip,
+            &mut out,
+        );
+        assert!(
+            !term.lock().hold_view(),
+            "a press the program asked for never holds the view"
+        );
+        assert!(
+            !press.redraw,
+            "a press the program takes does not redraw the pane"
+        );
+        let at = above(2.0);
+        st.handle(
+            &ctx_at(&term, at, RightClick::CopyOrMenu),
+            &move_to(at),
+            &mut clip,
+            &mut out,
+        );
+        let effect = st.handle(
+            &ctx_at(&term, at, RightClick::CopyOrMenu),
+            &frame(),
+            &mut clip,
+            &mut out,
+        );
+        assert_eq!(
+            inputs(out),
+            vec![b"\x1b[<0;1;11M".to_vec(), b"\x1b[<32;6;1M".to_vec()],
+            "the program gets the press and the drag it asked for"
+        );
+        assert_eq!(
+            offset(&term.lock()),
+            0,
+            "a drag the program asked for never scrolls the history"
+        );
+        assert_eq!(
+            effect,
+            Effect::NONE,
+            "and a frame during it asks for nothing"
+        );
+
+        // The program asks for the mouse while a local drag is already held over the top edge: the
+        // frame now reports nothing, scrolls nothing, and lets the view follow output again.
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        d.at(cell(10.0), &left_press());
+        let at = above(2.0);
+        d.at(at, &move_to(at));
+        d.at(at, &frame());
+        assert!(
+            d.offset() > 0 && d.holds(),
+            "the drag scrolled and held while the program still did not have the mouse"
+        );
+        term.lock().feed(b"\x1b[?1000h\x1b[?1006h");
+        let stuck = d.at(at, &frame());
+        assert_eq!(
+            stuck,
+            Effect::NONE,
+            "a frame after the program took the mouse asks for nothing"
+        );
+        assert_eq!(
+            d.offset(),
+            3,
+            "and scrolls nothing more: the program scrolls itself"
+        );
+        assert!(
+            !d.holds(),
+            "a program holding the mouse gets the view: new output moves it again"
+        );
     }
 }

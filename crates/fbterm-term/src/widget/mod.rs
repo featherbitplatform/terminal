@@ -241,6 +241,9 @@ impl State {
         self.held = Some(Arc::downgrade(term));
         self.synced = None;
         self.input.reset();
+        // A drag cannot survive a new terminal or a rebuilt widget, so nothing may keep this
+        // terminal's view pinned to its old history any more (see `Terminal::set_hold_view`).
+        term.lock().set_hold_view(false);
         *self.cache.borrow_mut() = None;
     }
 }
@@ -393,6 +396,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TerminalView<'_, 
         }
         if effect.redraw {
             shell.request_redraw();
+        }
+        // An edge-scroll step asks for the next frame by itself: with the pointer held over the
+        // edge nothing else wakes the pane. iced keeps whatever request is already pending, so
+        // this never delays a redraw that is wanted sooner (see `input::Edge`).
+        if let Some(at) = effect.redraw_at {
+            shell.request_redraw_at(at);
         }
         if effect.capture {
             shell.capture_event();
