@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use feathercritty::grid::{Dimensions, Grid};
-use feathercritty::index::{Boundary, Column, Point};
+use feathercritty::index::{Boundary, Column, Line, Point};
 use feathercritty::term::cell::{Cell, Hyperlink};
 use iced::advanced::Clipboard;
 use iced::advanced::clipboard::Kind;
@@ -128,15 +128,20 @@ fn stable_at(term: &Terminal, point: Point) -> StablePoint {
     }
 }
 
-/// The grid point the drag anchor `anchor` shows now, through [`Terminal::grid_line`]. A line
-/// scrolled out of the scrollback is gone for good, and the selection can reach no higher than
-/// the grid's topmost line.
+/// The grid point the drag anchor `anchor` shows now: [`Terminal::grid_line`]'s mapping,
+/// clamped at both ends. A line outside the grid means its row left it - up out of the
+/// scrollback, where a scrolled-away line is gone for good, or down through a shrink that cut
+/// rows off the bottom - and [`Terminal::grid_line`]'s `None` cannot tell the two apart.
+/// Reading every `None` as "above" anchors a vanished bottom row at the oldest history line
+/// and selects the whole scrollback; each end of the grid is where its own lost line last
+/// showed.
 fn anchor_point(term: &Terminal, anchor: StablePoint) -> Point {
     let grid = term.term().grid();
-    let line = term
-        .grid_line(anchor.line)
-        .unwrap_or_else(|| grid.topmost_line());
-    Point::new(line, Column(usize::from(anchor.col)))
+    let line = (anchor.line - grid.scrolled_lines()).clamp(
+        i64::from(grid.topmost_line().0),
+        i64::from(grid.bottommost_line().0),
+    ) as i32;
+    Point::new(Line(line), Column(usize::from(anchor.col)))
 }
 
 #[derive(Default)]
@@ -2003,6 +2008,41 @@ mod tests {
         assert!(
             d.st.drag.is_none() && !d.holds(),
             "and the frame ends the drag the switch stranded, letting go of the view"
+        );
+    }
+
+    /// A shrink cuts rows off the bottom (when the program's cursor sits above the cut): a drag
+    /// anchored below it names a line no longer in the grid, and [`Terminal::grid_line`] reports
+    /// that with the same `None` a line scrolled out of the top gets. The selection must stop at
+    /// the last row, not swing to the oldest history line (see [`anchor_point`]).
+    #[test]
+    fn a_lost_anchor_below_the_screen_clamps_to_the_bottom() {
+        let mut t = filled(24);
+        // The emulator drops rows the program's cursor has passed; at the very bottom it keeps
+        // the newest rows instead and rotates the top ones into history, so park the cursor up
+        // the screen first, as any program redrawing itself does.
+        t.feed(b"\x1b[H");
+        let term = shared(t);
+        let mut d = Drag::new(&term);
+        // Press on the last row - the blank one a filled pane ends with - then the pane shrinks
+        // mid-drag: its four bottom rows, the anchor's among them, are cut.
+        d.at(cell(23.0), &left_press());
+        term.lock().resize(GridSize {
+            cols: 40,
+            rows: 20,
+            cell_width: 8.0,
+            cell_height: 16.0,
+            scale: 1.0,
+        });
+        let at = cell(10.0);
+        d.at(at, &move_to(at));
+        assert_eq!(
+            d.selection(),
+            (
+                Point::new(Line(10), Column(0)),
+                Point::new(Line(19), Column(0))
+            ),
+            "the anchor whose row shrank away reaches to the last row the pane shows, not down into the whole history"
         );
     }
 
