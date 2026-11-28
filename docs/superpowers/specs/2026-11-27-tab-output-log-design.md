@@ -1,6 +1,6 @@
 # Tab output log: design
 
-Date: 2026-11-27. Status: draft for the owner's approval.
+Date: 2026-11-27. Status: implemented on feature/tab-output-log.
 
 ## Intent
 

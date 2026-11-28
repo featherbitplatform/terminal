@@ -63,6 +63,33 @@ Each item shows its shortcut when the key would do the same thing: the menu of t
 
 A right-click never selects the tab. Only your own right-click opens the menu: nothing a program in a terminal sends can.
 
+## Logging output to a file
+
+Choose **Log output to file…** in the [tab menu](#the-tab-menu) or in the palette, and the focused pane's output is written to a file as it arrives. While the focused pane logs, the tab menu and the palette row read **Stop logging output**, and choosing either ends the log. Logging is per pane: each pane of a split tab can log to its own file, and a pane keeps its log when it is moved to another tab or merged. The action has no shortcut by default; give it one in Settings, **Keyboard** (Tabs group), or with `log_output` in the [`[keys]` table](keyboard-shortcuts#the-keys-table).
+
+The Save dialog opens with a name like `zsh 2026-10-24 15.30.txt`, the pane's title and the local time. The extension you save with picks the format: `.txt` is plain text, `.ansi` keeps the colors and text styles as escape sequences. A compressed name (`.gz`) is refused: a running log must stay readable, so gzip is offered only for [exporting a tab](keyboard-shortcuts#exporting-a-tab).
+
+The file starts with everything the pane still holds in its scrollback, oldest line first, and every new line is appended as it scrolls into history, so `tail -f` follows it. Stopping the log, closing the pane, or quitting writes the lines still on the screen, so the file ends with what the pane was showing.
+
+Full-screen programs (editors, pagers, `htop`) run on the alternate screen, which is not logged: while one is showing, nothing new is appended. What was on the normal screen before it is written when the log stops.
+
+Logging needs scrollback above 0: the lines are taken from the pane's history. Set **Scrollback** above 0 in Settings (Terminal), or `scrollback_lines` in [`settings.toml`](files#settingstoml). Setting it to 0 stops every running log, and starting a log while it is 0 changes nothing: a notice says logging needs scrollback.
+
+Logs are not restored when fbterm restarts: after a restart, start them again. Quitting stops every running log and waits up to 2 seconds for the files to be written out.
+
+A tab with a logging pane shows a small file icon before its name, in the tab bar and in the [left column](#tabs-on-the-left). Hover the icon or the row, and the tooltip names the files, one line per logging pane. Nothing a program prints can start, stop or redirect a log: only the menu, the palette, the tab's icon and Settings (through the scrollback setting) touch it.
+
+### Limits
+
+In normal use every line reaches the file. In these rare cases a line `[fbterm: N lines not logged]` marks what was lost, and a resize can repeat a few lines:
+
+- Scrollback set below the pane's own height, where a whole screenful can scroll out before the log catches up.
+- A program clearing the screen and history inside one synchronized update, before the screen's lines were written.
+- A burst larger than the scrollback inside one synchronized update, which enters history in one step.
+- A terminal reset (`reset`) drops the screen without logging it, without a marker line.
+- A resize right after logging starts may mark some of the history the writer had not reached as not logged.
+- Changing the width can write a long wrapped line twice, or write again the rows a resize brings back from history.
+
 ## The Welcome tab
 
 The first time fbterm starts without `tab_bar` or `check_updates` in `settings.toml` (a fresh install, or the first launch after upgrading to a version with these settings), a **Welcome** tab opens beside your sessions and asks two things: where open sessions should be listed, with a small picture of each layout, and whether fbterm may [check for updates](files#update-check). Each choice applies and is saved as soon as you click it, so you can see the tabs move before deciding. **Done**, the tab's close button or the close-tab shortcut closes it; whatever you did not answer keeps its default (tabs on top, no update check), and the tab does not come back. Quitting with it still open leaves the questions open, so it shows again next time.
