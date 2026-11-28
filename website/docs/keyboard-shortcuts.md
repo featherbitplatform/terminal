@@ -14,7 +14,7 @@ On macOS the shortcuts use `Cmd`, and `Option` only for moving between panes; ne
 
 ## Copy and paste
 
-Select text by dragging with the mouse (double-click selects a word, triple-click a line, `Shift`+click extends the selection).
+Select text by dragging with the mouse (double-click selects a word, triple-click a line, `Shift`+click extends the selection). Dragging past the top or bottom edge of the pane keeps the selection growing while the history scrolls under it, so you can select more than one screen of output; letting go stops the scrolling and leaves the view where you dragged it.
 
 | Action | macOS | Linux and Windows |
 | --- | --- | --- |
