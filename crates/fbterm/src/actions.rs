@@ -1,11 +1,15 @@
 //! What application actions do (shortcuts, tab-bar buttons and the palette), and the palette.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use iced::{Task, window};
 
 use crate::app::{App, Message};
 use crate::editor::EditorMsg;
 use crate::keys::Action;
-use crate::layout::{Dir, Side};
+use crate::layout::{Dir, PaneId, Side};
+use crate::output_log::STOP_LABEL;
 use crate::palette::{self, PaletteItem, PaletteMsg, PaletteState, Pick, Placing, Stage};
 use crate::pane_actions::Zoom;
 use crate::settings_window::SettingsMsg;
@@ -94,6 +98,7 @@ impl App {
                 Task::none()
             }
             Action::ExportTab => self.export_tab(wid),
+            Action::LogOutput => self.toggle_log(wid, None),
             Action::Quit => self.quit_asking(),
             Action::Find => match wid {
                 Some(wid) => self.find(wid, crate::find::FindMsg::Open),
@@ -141,10 +146,11 @@ impl App {
         }
         let items = self.palette_items();
         let windows = &self.windows;
+        let logging = &self.output_logs;
         for (wid, state) in self.palettes.iter_mut() {
             let window = windows.get(wid);
             state.set_items(
-                items_for(window, items.clone()),
+                items_for(window, logging, items.clone()),
                 terminal_active(window),
                 &self.recency,
             );
@@ -169,7 +175,7 @@ impl App {
             return Task::none();
         }
         let window = self.windows.get(&wid);
-        let items = items_for(window, self.palette_items());
+        let items = items_for(window, &self.output_logs, self.palette_items());
         let state = PaletteState::new(items, query, terminal_active(window), &self.recency);
         let input = state.input.clone();
         self.palettes.insert(wid, state);
@@ -374,7 +380,8 @@ fn needs_terminal(action: Action) -> bool {
         | Action::SplitDown
         | Action::RenameTab
         | Action::Reconnect
-        | Action::ExportTab => true,
+        | Action::ExportTab
+        | Action::LogOutput => true,
         Action::NewTab
         | Action::CloseTab
         | Action::NextTab
@@ -410,12 +417,32 @@ fn terminal_active(window: Option<&WindowState>) -> bool {
         .is_some_and(|t| t.page.is_some())
 }
 
-/// The launcher rows for `window`.
-fn items_for(window: Option<&WindowState>, mut items: Vec<PaletteItem>) -> Vec<PaletteItem> {
+/// The launcher rows for `window`. On a window showing a terminal tab the log row is named
+/// for what pressing it does now: the focused pane logging gets `Stop logging output`.
+fn items_for(
+    window: Option<&WindowState>,
+    logging: &HashMap<PaneId, (PathBuf, u64)>,
+    mut items: Vec<PaletteItem>,
+) -> Vec<PaletteItem> {
     if !terminal_active(window) {
         items.retain(
             |i| !matches!(i, PaletteItem::Action { action, .. } if needs_terminal(*action)),
         );
+        return items;
+    }
+    let focused_logs = window
+        .and_then(WindowState::active_tab)
+        .is_some_and(|t| logging.contains_key(&t.focused));
+    if focused_logs {
+        for item in &mut items {
+            if let PaletteItem::Action {
+                action: Action::LogOutput,
+                label,
+            } = item
+            {
+                *label = STOP_LABEL.into();
+            }
+        }
     }
     items
 }

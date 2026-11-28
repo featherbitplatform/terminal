@@ -50,6 +50,10 @@
 //!   query (also after about a second).
 //! - `FBTERM_DEMO_RENAME=<text>`: open the rename field on the first window's active tab with
 //!   this text (also after about a second).
+//! - `FBTERM_DEMO_LOG=<path>`: start logging a window's active tab's focused pane to this file
+//!   (the first window with such a pane, lowest window id first; also after about a second,
+//!   waiting for the pane; the Save dialog is answered by the aid itself, so none opens; a
+//!   screenshot waits for the log icon).
 //! - `FBTERM_DEMO_CHROME=windows|linux[:<button-layout>]`: draw that system's window controls
 //!   (in GNOME's `button-layout` form for Linux, e.g. `linux:close,minimize,maximize:`) on
 //!   any system, for screenshots.
@@ -102,6 +106,7 @@ mod layout;
 mod memory;
 mod move_watch;
 mod net;
+mod output_log;
 mod pacing;
 mod palette;
 mod pane_actions;

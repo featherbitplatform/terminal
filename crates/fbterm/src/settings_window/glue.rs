@@ -6,13 +6,14 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use fbterm_config::{SettingChange, Settings, WindowDecorations};
-use fbterm_term::{ColorScheme, TerminalStyle};
+use fbterm_term::{ColorScheme, LogError, TerminalStyle};
 use iced::{Font, Task, window};
 use parking_lot::Mutex;
 
 use super::{SettingsMsg, SettingsState, WRITE_DEBOUNCE, Write, thousands};
 use crate::app::{App, Message, SettingsSource};
 use crate::chrome::Chrome;
+use crate::export::{ExportNotice, NoticeKind};
 use crate::tabs::{Page, Pane, Tab};
 
 /// `name` as a `'static` str: iced wants font names that live for the whole process. Each
@@ -550,8 +551,11 @@ impl App {
     /// Set every open terminal's scrollback limit. If any lost lines, release the freed memory
     /// and, for a change from `settings.toml`, say how many tabs lost their oldest lines. A pane
     /// that lost lines and has a find bar open searches again, so the bar does not keep
-    /// counting or stepping to matches that are gone.
+    /// counting or stepping to matches that are gone. A limit of 0 also ends every output log
+    /// (`Terminal::set_scrollback` does that per terminal); when panes were logging, the notice
+    /// says why the files stopped, and their `Ended` messages clear `output_logs`.
     fn apply_scrollback(&mut self, lines: usize, source: SettingsSource) -> Task<Message> {
+        let was_logging = !self.output_logs.is_empty();
         let mut trimmed_panes = Vec::new();
         let mut trimmed = 0;
         for tab in self.windows.values().flat_map(|w| &w.tabs) {
@@ -565,6 +569,19 @@ impl App {
             }
             if trimmed_panes.len() > before {
                 trimmed += 1;
+            }
+        }
+        if lines == 0 && was_logging {
+            // The loop above ended every log: with 0 scrollback the normal screen keeps
+            // nothing a log could catch. Say so in the window being applied from; the
+            // writers' `Ended` messages remove the panes from `output_logs`.
+            if let Some(window) = self.focused_window() {
+                self.log_notice = Some(ExportNotice {
+                    window,
+                    kind: NoticeKind::Info,
+                    text: LogError::NoScrollback.to_string(),
+                    path: None,
+                });
             }
         }
         if trimmed == 0 {

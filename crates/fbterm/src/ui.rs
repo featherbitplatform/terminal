@@ -43,6 +43,9 @@ pub const ICON_TUNNELS: &str = "\u{e4e3}"; // cable
 pub const ICON_SEARCH: &str = "\u{e151}";
 pub const ICON_FOLDER: &str = "\u{e0d7}";
 pub const ICON_FILE: &str = "\u{e0c0}";
+/// A pane's log file, on the tab of a tab holding a logging pane (file-text is not in the
+/// bundled subset, so this is the plain file glyph `ICON_FILE` already carries).
+pub const ICON_LOG: &str = "\u{e0c0}";
 pub const ICON_FOLDER_LINK: &str = "\u{e33b}"; // folder-symlink
 pub const ICON_FILE_LINK: &str = "\u{e327}"; // file-symlink
 pub const ICON_PARENT: &str = "\u{e0a4}"; // corner-left-up

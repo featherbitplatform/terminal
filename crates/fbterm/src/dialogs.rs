@@ -270,9 +270,11 @@ impl App {
         }
     }
 
-    /// The editor job ended: a quit waiting for it exits now.
-    pub(crate) fn editor_job_ended(&self) -> Task<Message> {
+    /// The editor job ended: a quit waiting for it exits now (after the pane logs have had
+    /// their bounded wait: see [`App::finish_logs`]).
+    pub(crate) fn editor_job_ended(&mut self) -> Task<Message> {
         if self.exit_waiting {
+            self.finish_logs();
             iced::exit()
         } else {
             Task::none()
