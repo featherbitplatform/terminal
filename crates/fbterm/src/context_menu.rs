@@ -937,7 +937,7 @@ mod tests {
         let (mut app, wid, pane) = app_with_pane();
         open_menu(&mut app, wid, pane, false);
         assert_eq!(app.context_menu.as_ref().unwrap().selected, MenuItem::Paste);
-        // `Up` steps over the close item to Paste again: never onto the disabled Copy.
+        // `Up` wraps onto the close item, skipping the disabled Copy, and on again back to Paste.
         let _ = app.update(Message::ContextMenu(wid, MenuMsg::Up));
         assert_eq!(
             app.context_menu.as_ref().unwrap().selected,
@@ -1076,21 +1076,28 @@ mod tests {
         assert_eq!(MenuItem::ClosePane.title(), "Close pane");
     }
 
-    /// Choosing it closes the pane the menu was opened over, not the one focused before, and
-    /// the tab with it when it was the tab's only pane.
+    /// Choosing it closes the pane the menu was opened over, not whichever pane is focused when
+    /// the choice lands, and the tab with it when it was the tab's only pane.
     #[test]
     fn choosing_close_in_the_pane_menu_closes_that_pane() {
         let (mut app, wid, a, b) = app_with_split();
         right_click(&mut app, wid, b);
+        // The other pane takes focus while the menu is up: the item still closes what it was
+        // opened over.
+        let _ = app.focus_pane(wid, a);
+        assert_eq!(
+            app.windows[&wid].tabs[0].focused, a,
+            "another pane is focused when the choice lands"
+        );
         let _ = app.update(Message::ContextMenu(
             wid,
             MenuMsg::Choose(MenuItem::ClosePane),
         ));
         let w = &app.windows[&wid];
         assert!(w.tabs[0].pane(b).is_none(), "the right-clicked pane closes");
-        assert!(w.tabs[0].pane(a).is_some(), "its neighbour stays");
+        assert!(w.tabs[0].pane(a).is_some(), "the focused pane stays");
         assert_eq!(w.tabs.len(), 1, "the tab keeps its other pane");
-        assert_eq!(w.tabs[0].focused, a, "focus moves to the pane that stays");
+        assert_eq!(w.tabs[0].focused, a, "the pane that stays keeps focus");
         assert!(app.context_menu.is_none(), "a choice closes the menu");
 
         // A tab's only pane: the same item closes the tab.
@@ -1104,6 +1111,49 @@ mod tests {
             app.windows[&wid].tabs.is_empty(),
             "the last pane closes the tab"
         );
+    }
+
+    /// A transfer running on the clicked pane's connection: the menu asks about it first and
+    /// closes nothing until the user answers.
+    #[test]
+    fn closing_from_the_pane_menu_asks_about_running_transfers() {
+        use crate::file_panel::state::{ProfilePanel, TransferRow};
+        use crate::prompts::{Closing, Dialog};
+        use fbterm_session::ssh::transfer::TransferId;
+        use std::sync::Arc;
+
+        let (mut app, wid, _, b) = app_with_split();
+        // Its own profile, so closing it would leave that connection with no pane.
+        let profile = app.windows[&wid].tabs[0].pane(b).unwrap().profile;
+        let mut panel = ProfilePanel::new();
+        panel.transfers.push(TransferRow::upload(
+            TransferId::next(),
+            "app.log".into(),
+            Arc::new(|| {}),
+        ));
+        app.file_panels.by_profile.insert(profile, panel);
+        right_click(&mut app, wid, b);
+        let _ = app.update(Message::ContextMenu(
+            wid,
+            MenuMsg::Choose(MenuItem::ClosePane),
+        ));
+        let asked = match app.prompts.front(wid) {
+            Some(Dialog::Transfers {
+                count,
+                in_place,
+                then,
+            }) => Some((*count, *in_place, *then)),
+            _ => None,
+        };
+        assert_eq!(
+            asked,
+            Some((1, false, Closing::Pane(b))),
+            "the transfers question opens first, about the clicked pane"
+        );
+        let w = &app.windows[&wid];
+        assert_eq!(w.tabs[0].panes.len(), 2, "no pane closes first");
+        assert_eq!(w.tabs.len(), 1, "no tab closes first");
+        assert!(app.context_menu.is_none(), "a choice closes the menu");
     }
 
     /// What the menu's full-window layer does with `event` with the pointer at `at`:
