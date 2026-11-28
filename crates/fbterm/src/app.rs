@@ -636,6 +636,17 @@ fn query_mode(id: window::Id, drawn: bool) -> Task<Message> {
     Task::batch([now, settled, maximized, maximized_settled])
 }
 
+/// Record `id`'s fullscreen state in `set` and report whether it changed. [`query_mode`] asks
+/// for the mode again after every resize, so the same state arrives several times in a row and
+/// only a real change may act on it.
+fn fullscreen_changed(set: &mut HashSet<window::Id>, id: window::Id, fullscreen: bool) -> bool {
+    if fullscreen {
+        set.insert(id)
+    } else {
+        set.remove(&id)
+    }
+}
+
 /// The chrome cell the app switches: the one every window reads, or in tests one of its own,
 /// so a test that switches cannot change the chrome other tests see.
 fn app_chrome_cell() -> &'static chrome::ChromeCell {
@@ -1500,12 +1511,16 @@ impl App {
                 Task::batch([self.window_resized(id, size), query_mode(id, drawn)])
             }
             Message::WindowMode(id, mode) => {
-                if mode == window::Mode::Fullscreen {
-                    self.fullscreen.insert(id);
+                let fullscreen = mode == window::Mode::Fullscreen;
+                if fullscreen_changed(&mut self.fullscreen, id, fullscreen) {
+                    // Entering native fullscreen hides the corner toolbar (AppKit draws it as a
+                    // band in its own fullscreen strip), leaving shows it again.
+                    chrome::set_corner_toolbar_shown(id, !fullscreen)
                 } else {
-                    self.fullscreen.remove(&id);
+                    // The mode is re-queried after every resize: a report of the state the
+                    // window is already in changes nothing.
+                    Task::none()
                 }
-                Task::none()
             }
             Message::WindowMaximized(id, maximized) => {
                 if maximized {
@@ -1656,5 +1671,56 @@ mod query_mode_tests {
         // And the maximized state now and once settled: an X11 window manager can update it
         // after the resize, and the controls' glyph and the edges follow it.
         assert_eq!(query_mode(id, true).units(), 4);
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_changed_tests {
+    use super::fullscreen_changed;
+    use iced::window;
+    use std::collections::HashSet;
+
+    /// The mode is re-queried after every resize, so the app acts on a window's fullscreen
+    /// state only when it really changes: entering hides the corner toolbar once, leaving shows
+    /// it once, and every window keeps its own state.
+    #[test]
+    fn entering_and_leaving_fullscreen_change_the_toolbar_once() {
+        let id = window::Id::unique();
+        let mut fullscreen = HashSet::new();
+        assert!(
+            fullscreen_changed(&mut fullscreen, id, true),
+            "a window that has just gone fullscreen must hide its corner toolbar once"
+        );
+        for _ in 0..3 {
+            assert!(
+                !fullscreen_changed(&mut fullscreen, id, true),
+                "a window already fullscreen must not hide its corner toolbar again"
+            );
+        }
+        assert!(
+            fullscreen_changed(&mut fullscreen, id, false),
+            "a window that has just left fullscreen must show its corner toolbar once"
+        );
+        for _ in 0..3 {
+            assert!(
+                !fullscreen_changed(&mut fullscreen, id, false),
+                "a window that is not fullscreen must not show its corner toolbar again"
+            );
+        }
+        // A second window keeps its own state: its first report is a change, while the first
+        // window's report of the state it is already in is not.
+        let other = window::Id::unique();
+        assert!(
+            fullscreen_changed(&mut fullscreen, other, true),
+            "another window going fullscreen has its own change to report"
+        );
+        assert!(
+            !fullscreen_changed(&mut fullscreen, id, false),
+            "a window that is not fullscreen must not show its corner toolbar again"
+        );
+        assert!(
+            !fullscreen_changed(&mut fullscreen, other, true),
+            "a window already fullscreen must not hide its corner toolbar again"
+        );
     }
 }
