@@ -238,11 +238,17 @@ impl State {
         {
             return;
         }
+        // A drag cannot survive a new terminal or a rebuilt widget, so nothing may keep the
+        // previous terminal's view pinned to its history any more (see `Terminal::set_hold_view`
+        // - the hold belongs to the terminal whose view it pins, so it goes to the old one,
+        // while it still exists; a freed terminal needs nothing).
+        if let Some(old) = self.held.as_ref().and_then(|w| w.upgrade()) {
+            old.lock().set_hold_view(false);
+        }
         self.held = Some(Arc::downgrade(term));
         self.synced = None;
         self.input.reset();
-        // A drag cannot survive a new terminal or a rebuilt widget, so nothing may keep this
-        // terminal's view pinned to its old history any more (see `Terminal::set_hold_view`).
+        // And the new terminal arrives clean: a rebound slot inherits no hold.
         term.lock().set_hold_view(false);
         *self.cache.borrow_mut() = None;
     }
@@ -397,9 +403,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TerminalView<'_, 
         if effect.redraw {
             shell.request_redraw();
         }
-        // An edge-scroll step asks for the next frame by itself: with the pointer held over the
-        // edge nothing else wakes the pane. iced keeps whatever request is already pending, so
-        // this never delays a redraw that is wanted sooner (see `input::Edge`).
+        // An edge-scroll step asks only for a timed redraw: with the pointer held over the edge
+        // nothing else wakes the pane. iced keeps whatever request is already pending, so this
+        // never delays a redraw that is wanted sooner (see `input::Edge`).
         if let Some(at) = effect.redraw_at {
             shell.request_redraw_at(at);
         }
@@ -526,6 +532,26 @@ mod tests {
             scale: 1.0,
         };
         Arc::new(parking_lot::Mutex::new(crate::Terminal::new(size, 10)))
+    }
+
+    /// A pane rebound to another terminal must release the old one's held view: the hold pins
+    /// the old terminal's own rows, and its drag died with the rebinding (see `State::hold`).
+    #[test]
+    fn rebinding_the_view_releases_the_old_terminals_hold() {
+        let old = term();
+        let fresh = term();
+        let mut state = State::default();
+        state.hold(&old);
+        old.lock().set_hold_view(true); // a drag on that terminal pinned its view
+        state.hold(&fresh);
+        assert!(
+            !old.lock().hold_view(),
+            "showing a new terminal lets go of the old terminal's held view"
+        );
+        assert!(
+            !fresh.lock().hold_view(),
+            "and the new terminal is not shown already pinned"
+        );
     }
 
     /// The frame-cache decision, as a pure function over two keys. A store eviction or refusal for
