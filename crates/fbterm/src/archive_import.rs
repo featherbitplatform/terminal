@@ -891,7 +891,11 @@ fn error_profile(error: &ValidationError) -> &str {
         | ValidationError::TunnelPort { profile, .. }
         | ValidationError::TunnelTargetPort { profile, .. }
         | ValidationError::EmptyTunnelBind { profile, .. }
-        | ValidationError::EmptyTunnelHost { profile, .. } => profile,
+        | ValidationError::EmptyTunnelHost { profile, .. }
+        | ValidationError::EmptyEnvName { profile }
+        | ValidationError::EnvName { profile, .. }
+        | ValidationError::EnvValue { profile, .. }
+        | ValidationError::DuplicateEnv { profile, .. } => profile,
     }
 }
 
@@ -932,6 +936,22 @@ fn message(error: &ValidationError) -> String {
         }
         ValidationError::EmptyTunnelHost { name, .. } => {
             format!("Tunnel {} has an empty host.", shown(name))
+        }
+        ValidationError::EmptyEnvName { .. } => "One of its variables has no name.".into(),
+        ValidationError::EnvName { name, .. } => {
+            format!(
+                "Its variable name {} cannot contain \"=\" or a NUL character.",
+                shown(name)
+            )
+        }
+        ValidationError::EnvValue { name, .. } => {
+            format!(
+                "Its variable {} has a NUL character in its value.",
+                shown(name)
+            )
+        }
+        ValidationError::DuplicateEnv { name, .. } => {
+            format!("Two of its variables are named {}.", shown(name))
         }
     }
 }

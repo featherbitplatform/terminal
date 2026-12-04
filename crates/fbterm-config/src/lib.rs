@@ -14,8 +14,8 @@ pub mod store;
 
 pub use paths::Paths;
 pub use profile::{
-    AccentStyle, AuthMethod, LocalProfile, Profile, ProfileId, ProfileKind, Rgb, SshProfile,
-    StartMode, TunnelDef, TunnelKind,
+    AccentStyle, AuthMethod, EnvNameProblem, LocalProfile, Profile, ProfileId, ProfileKind, Rgb,
+    SshProfile, StartMode, TunnelDef, TunnelKind, env_name_problem, env_names_clash, same_env_name,
 };
 pub use settings::{
     MacosBlurStyle, MaxFps, SETTINGS_TEMPLATE, SecretStorage, Settings, TabBar,

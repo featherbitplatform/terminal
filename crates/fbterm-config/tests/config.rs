@@ -906,6 +906,98 @@ fn empty_tunnel_name_is_invalid() {
 }
 
 #[test]
+fn env_names_compare_by_system_rule() {
+    assert!(same_env_name("PATH", "PATH", false));
+    assert!(!same_env_name("Path", "PATH", false));
+    assert!(same_env_name("Path", "PATH", true));
+    assert!(!same_env_name("PATH", "PATHS", true));
+    assert_eq!(env_names_clash("Path", "PATH"), cfg!(windows));
+}
+
+#[test]
+fn env_name_rules() {
+    assert_eq!(env_name_problem(""), Some(EnvNameProblem::Empty));
+    assert_eq!(env_name_problem("  "), Some(EnvNameProblem::Empty));
+    assert_eq!(env_name_problem("A=B"), Some(EnvNameProblem::Forbidden));
+    assert_eq!(env_name_problem("A\0"), Some(EnvNameProblem::Forbidden));
+    assert_eq!(env_name_problem("EDITOR"), None);
+    assert_eq!(env_name_problem("my var"), None);
+}
+
+#[test]
+fn bad_env_names_and_values_are_validation_errors() {
+    let mut zsh = local("zsh");
+    if let ProfileKind::Local(l) = &mut zsh.kind {
+        l.env.insert(String::new(), "x".into());
+        l.env.insert("A=B".into(), "1".into());
+        l.env.insert("OK".into(), "a\0b".into());
+        l.env.insert("FINE".into(), "a=b c".into());
+    }
+    // Map order is "", "A=B", "FINE", "OK": the empty name, the forbidden name
+    // and the NUL inside "OK"'s value are errors; "FINE"'s value is fine.
+    assert_eq!(
+        ProfileStore {
+            profiles: vec![zsh]
+        }
+        .validate(),
+        vec![
+            ValidationError::EmptyEnvName {
+                profile: "zsh".into()
+            },
+            ValidationError::EnvName {
+                profile: "zsh".into(),
+                name: "A=B".into()
+            },
+            ValidationError::EnvValue {
+                profile: "zsh".into(),
+                name: "OK".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn env_names_differing_only_by_case_are_duplicates_on_windows_only() {
+    let mut zsh = local("zsh");
+    if let ProfileKind::Local(l) = &mut zsh.kind {
+        l.env.insert("PATH".into(), "a".into());
+        l.env.insert("Path".into(), "b".into());
+    }
+    let errs = ProfileStore {
+        profiles: vec![zsh],
+    }
+    .validate();
+    if cfg!(windows) {
+        // "PATH" sorts before "Path", so the later key is the one named.
+        assert_eq!(
+            errs,
+            vec![ValidationError::DuplicateEnv {
+                profile: "zsh".into(),
+                name: "Path".into()
+            }]
+        );
+    } else {
+        assert!(errs.is_empty());
+    }
+}
+
+#[test]
+fn a_plain_env_table_validates() {
+    let mut zsh = local("zsh");
+    if let ProfileKind::Local(l) = &mut zsh.kind {
+        l.env.insert("EDITOR".into(), "nvim".into());
+        l.env.insert("LANG".into(), "en_US.UTF-8".into());
+    }
+    assert!(
+        ProfileStore {
+            profiles: vec![zsh]
+        }
+        .validate()
+        .is_empty()
+    );
+}
+
+#[test]
 fn local_port_zero_is_invalid() {
     let mut a = ssh("a", vec![]);
     ssh_mut(&mut a).tunnels = vec![
