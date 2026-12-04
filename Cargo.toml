@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -56,8 +56,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 # Profile archives and the vault: passphrase (scrypt) encryption only, no other recipients.
-# 0.12 needs a prerelease `kem` 0.3 API while russh needs the released one; Cargo allows only one.
-age = { version = "0.11.5", default-features = false }
+# 0.13 always links its other recipients' crates (hpke, ml-kem, x-wing, p256); no feature turns
+# them off, and fbterm never calls them.
+age = { version = "0.13.0", default-features = false }
 # Wipes secret buffers (archive plaintext, archived secrets and key files) when dropped.
 zeroize = { version = "1.9.1", features = ["serde"] }
 # Key file bytes inside the archive TOML.

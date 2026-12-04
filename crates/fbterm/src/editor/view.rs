@@ -6,6 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
+use super::env_view::environment;
 use super::ssh_view::{auth, jumps, tunnels};
 use super::{ACCENTS, Draft, DraftKind, EditorMsg, EditorState};
 use crate::app::Message;
@@ -434,7 +435,9 @@ fn form<'a>(
                     &l.cwd,
                     true,
                     on(EditorMsg::Cwd),
-                ));
+                ))
+                .push(section(t, "Environment"))
+                .push(environment(t, l, editable));
         }
         DraftKind::Ssh(s) => {
             col = col

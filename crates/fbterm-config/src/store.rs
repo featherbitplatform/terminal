@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::profile::{Profile, ProfileId, ProfileKind, SshProfile, TunnelKind};
+use crate::profile::{
+    EnvNameProblem, Profile, ProfileId, ProfileKind, SshProfile, TunnelKind, env_name_problem,
+    env_names_clash,
+};
 
 /// Failure to read, parse or write a configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +84,26 @@ pub enum ValidationError {
         profile: String,
         name: String,
     },
+    /// A local profile's variable has an empty name.
+    EmptyEnvName {
+        profile: String,
+    },
+    /// A local profile's variable name contains `=` or a NUL character.
+    EnvName {
+        profile: String,
+        name: String,
+    },
+    /// A local profile's variable value contains a NUL character.
+    EnvValue {
+        profile: String,
+        name: String,
+    },
+    /// A local profile's table holds two names of the same variable (Windows
+    /// counts names differing by ASCII case as one).
+    DuplicateEnv {
+        profile: String,
+        name: String,
+    },
 }
 
 impl fmt::Display for ValidationError {
@@ -131,6 +154,24 @@ impl fmt::Display for ValidationError {
                     f,
                     "tunnel {name:?} of profile {profile:?} has an empty host"
                 )
+            }
+            Self::EmptyEnvName { profile } => {
+                write!(f, "profile {profile:?} has a variable without a name")
+            }
+            Self::EnvName { profile, name } => {
+                write!(
+                    f,
+                    "variable {name:?} of profile {profile:?} cannot contain \"=\" or a NUL character"
+                )
+            }
+            Self::EnvValue { profile, name } => {
+                write!(
+                    f,
+                    "variable {name:?} of profile {profile:?} has a NUL character in its value"
+                )
+            }
+            Self::DuplicateEnv { profile, name } => {
+                write!(f, "profile {profile:?} has two variables named {name:?}")
             }
         }
     }
@@ -246,6 +287,42 @@ impl ProfileStore {
         for p in &self.profiles {
             if !seen.insert(p.name.as_str()) && reported.insert(p.name.as_str()) {
                 errors.push(ValidationError::DuplicateName(p.name.clone()));
+            }
+            if let ProfileKind::Local(local) = &p.kind {
+                // Map order: for each entry its name and value problems, then one
+                // duplicate for each key that clashes with an earlier key (the
+                // later key is the one named).
+                let mut earlier: Vec<&str> = Vec::new();
+                for (name, value) in &local.env {
+                    match env_name_problem(name) {
+                        Some(EnvNameProblem::Empty) => {
+                            errors.push(ValidationError::EmptyEnvName {
+                                profile: p.name.clone(),
+                            });
+                        }
+                        Some(EnvNameProblem::Forbidden) => {
+                            errors.push(ValidationError::EnvName {
+                                profile: p.name.clone(),
+                                name: name.clone(),
+                            });
+                        }
+                        None => {
+                            if value.contains('\0') {
+                                errors.push(ValidationError::EnvValue {
+                                    profile: p.name.clone(),
+                                    name: name.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if earlier.iter().any(|e| env_names_clash(e, name)) {
+                        errors.push(ValidationError::DuplicateEnv {
+                            profile: p.name.clone(),
+                            name: name.clone(),
+                        });
+                    }
+                    earlier.push(name);
+                }
             }
             let ProfileKind::Ssh(ssh) = &p.kind else {
                 continue;

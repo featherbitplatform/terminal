@@ -61,6 +61,8 @@ Duplicate copies the saved profile, so it is refused while the editor has unsave
 | `cwd` | path | the app's default | Working directory. |
 | `env` | table of strings | `{}` | Extra environment variables. |
 
+The profile editor's **Environment** section lists the profile's variables and edits, removes and adds them. Values are saved as plain text in `profiles.toml`, so do not put passwords or tokens there. Names ignore case on Windows, where `Path` and `PATH` are one variable and a second one of them is refused. A shell's own startup files run afterwards and can override a variable. A profile that runs WSL passes a variable on only when `WSLENV` lists it. Changes apply to tabs opened after the save.
+
 ## SSH profiles (`kind = "ssh"`)
 
 | Field | Type | Default | Meaning |
