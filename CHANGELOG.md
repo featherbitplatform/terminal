@@ -2,6 +2,20 @@
 
 All notable changes to featherbit terminal (`fbterm`). The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each version links to its GitHub release, where the downloads are.
 
+## [0.13.0] - 2026-12-04
+
+### Added
+
+- Environment variables in the profile editor: a local profile has an `Environment` section that lists the variables set for its shell, where you can change a name or a value, remove a variable and add new ones. Until now they could only be written by hand in `profiles.toml`. They are saved there as plain text, so they are not the place for passwords or tokens, and they apply to tabs opened after the save ([#125](https://github.com/featherbitplatform/terminal/pull/125)).
+
+### Changed
+
+- A variable with an empty name, a name containing `=`, or a NUL character in its name or value is now reported as a problem of `profiles.toml` when the file is loaded, where before the tab failed to start. On Windows, two names that differ only by case are reported as the same variable ([#125](https://github.com/featherbitplatform/terminal/pull/125)).
+
+### Security
+
+- Updated the dependencies that had security advisories: `age` 0.11.5 to 0.13.0, `russh` 0.65.0 to 0.65.4 and `pageant` 0.2.4 to 0.2.5, which also bring fixed versions of `curve25519-dalek` and `rsa`. Vaults and profile archives are unaffected: files written by earlier versions open as before ([#126](https://github.com/featherbitplatform/terminal/pull/126)).
+
 ## [0.12.0] - 2026-11-28
 
 ### Added
@@ -265,6 +279,7 @@ The first release: the daily driver milestone, macOS only.
 - Compact scrollback history: a live `scrollback_lines` setting with a Settings confirmation, and memory given back when tabs close ([#2](https://github.com/featherbitplatform/terminal/pull/2)).
 - Unsigned macOS `.dmg` packaging and the release workflow ([#1](https://github.com/featherbitplatform/terminal/pull/1)).
 
+[0.13.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.13.0
 [0.12.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.12.0
 [0.11.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.11.0
 [0.10.1]: https://github.com/featherbitplatform/terminal/releases/tag/v0.10.1
