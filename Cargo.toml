@@ -57,7 +57,7 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 # Profile archives and the vault: passphrase (scrypt) encryption only, no other recipients.
 # 0.12 needs a prerelease `kem` 0.3 API while russh needs the released one; Cargo allows only one.
-age = { version = "0.11.5", default-features = false }
+age = { version = "0.13.0", default-features = false }
 # Wipes secret buffers (archive plaintext, archived secrets and key files) when dropped.
 zeroize = { version = "1.9.1", features = ["serde"] }
 # Key file bytes inside the archive TOML.

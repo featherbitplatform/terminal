@@ -28,11 +28,6 @@ version = 2
 # cosmic-text stack) are outside our control. Vulnerabilities still fail at any depth.
 unmaintained = "workspace"
 ignore = [
-    # Marvin attack (timing side channel in RSA private-key operations) in the `rsa` crate, via
-    # russh's `rsa` feature; no fixed release exists. Kept so RSA host keys verify and RSA user
-    # keys work. Exposure is limited to signing the auth request with a local RSA user key once
-    # per connection, which gives a network observer one timing sample per login.
-    { id = "RUSTSEC-2023-0071", reason = "no fixed rsa release; RSA user/host keys needed, see comment" },
     # chrono is unmaintained (no vulnerability); russh and russh-sftp depend on it, so dropping our
     # own use would not remove it. Revisit when they move to jiff or time.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, not vulnerable; pulled in by russh and russh-sftp" },
