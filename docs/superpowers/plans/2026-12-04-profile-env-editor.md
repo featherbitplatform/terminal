@@ -158,13 +158,13 @@ names_differing_by_case_follow_the_system_rule
 an_untouched_profile_saves_the_same_table
     // env {A:1,B:"x y"}; edit only the profile name; save -> env equal to the original map
 stale_row_indices_change_nothing
-    // env {A:1}; EnvRemove(5), EnvName(5,"x"), EnvValue(5,"x") each return false from ed.update and rows unchanged
+    // env {A:1}; EnvRemove(5), EnvName(5,"x"), EnvValue(5,"x") each leave ed.dirty false and the rows unchanged (EditorState::update returns nothing)
 edits_mark_the_draft_changed_and_same_text_does_not
     // however tests.rs observes "unsaved changes" today; EnvValue(0,"1") on value "1" is not a change
 a_read_only_editor_ignores_env_edits
     // same setup as read_only_editor_ignores_edits in tests.rs
 ssh_drafts_ignore_env_messages
-    // EnvAdd on an SSH draft returns false
+    // EnvAdd on an SSH draft leaves ed.dirty false
 ```
 
 - [ ] **Step 2: Run** `cargo test -p fbterm editor::env_tests` and see it fail to compile.
