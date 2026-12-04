@@ -166,6 +166,54 @@ fn names_are_trimmed_on_save() {
 }
 
 #[test]
+fn an_untouched_name_with_spaces_keeps_its_key() {
+    let shell = local_with_env("zsh", &[(" A ", "1"), ("B", "2")]);
+    let mut store = ProfileStore {
+        profiles: vec![shell.clone()],
+    };
+    let (mut ed, _) = editor(&store);
+    ed.update(EditorMsg::Select(shell.id));
+    ed.update(EditorMsg::EnvValue(1, "3".into()));
+    ed.save(&mut store, &file()).unwrap();
+    assert_eq!(
+        saved_env(&store, shell.id),
+        env_map(&[(" A ", "1"), ("B", "3")]),
+        "the loaded key is written back as it was"
+    );
+}
+
+#[test]
+fn a_retyped_name_is_trimmed() {
+    let shell = local_with_env("zsh", &[(" A ", "1")]);
+    let mut store = ProfileStore {
+        profiles: vec![shell.clone()],
+    };
+    let (mut ed, _) = editor(&store);
+    ed.update(EditorMsg::Select(shell.id));
+    ed.update(EditorMsg::EnvName(0, " C ".into()));
+    ed.save(&mut store, &file()).unwrap();
+    assert_eq!(saved_env(&store, shell.id), env_map(&[("C", "1")]));
+}
+
+#[test]
+fn loaded_keys_that_differ_only_by_spaces_still_save() {
+    let shell = local_with_env("zsh", &[(" A ", "1"), ("A", "2")]);
+    let mut store = ProfileStore {
+        profiles: vec![shell.clone()],
+    };
+    let expected = saved_env(&store, shell.id);
+    let (mut ed, _) = editor(&store);
+    ed.update(EditorMsg::Select(shell.id));
+    ed.update(EditorMsg::Name("zsh2".into()));
+    ed.save(&mut store, &file()).unwrap();
+    assert_eq!(
+        saved_env(&store, shell.id),
+        expected,
+        "both keys survive a save that never touched them"
+    );
+}
+
+#[test]
 fn blank_rows_are_dropped_on_save() {
     let shell = local_with_env("zsh", &[("A", "1")]);
     let mut store = ProfileStore {
@@ -269,6 +317,96 @@ fn duplicate_names_block_the_save_and_keep_both_rows() {
 }
 
 #[test]
+fn the_duplicate_error_names_the_saved_profile_name() {
+    let shell = local("zsh");
+    let mut store = ProfileStore {
+        profiles: vec![shell.clone()],
+    };
+    let (mut ed, _) = editor(&store);
+    ed.update(EditorMsg::Select(shell.id));
+    ed.update(EditorMsg::Name("zsh  ".into()));
+    ed.update(EditorMsg::EnvAdd);
+    ed.update(EditorMsg::EnvName(0, "A".into()));
+    ed.update(EditorMsg::EnvValue(0, "1".into()));
+    ed.update(EditorMsg::EnvAdd);
+    ed.update(EditorMsg::EnvName(1, "A".into()));
+    ed.update(EditorMsg::EnvValue(1, "2".into()));
+    let Err(SaveError::Invalid(errs)) = ed.save(&mut store, &file()) else {
+        panic!("refused")
+    };
+    assert_eq!(
+        errs,
+        vec![ValidationError::DuplicateEnv {
+            profile: "zsh".into(),
+            name: "A".into(),
+        }],
+        "the error names the profile as the save writes it, without the trailing spaces"
+    );
+}
+
+#[test]
+fn three_rows_with_one_name_report_once() {
+    let shell = local("zsh");
+    let mut store = ProfileStore {
+        profiles: vec![shell.clone()],
+    };
+    let (mut ed, _) = editor(&store);
+    ed.update(EditorMsg::Select(shell.id));
+    for (i, value) in ["1", "2", "3"].into_iter().enumerate() {
+        ed.update(EditorMsg::EnvAdd);
+        ed.update(EditorMsg::EnvName(i, "A".into()));
+        ed.update(EditorMsg::EnvValue(i, value.into()));
+    }
+    let Err(SaveError::Invalid(errs)) = ed.save(&mut store, &file()) else {
+        panic!("refused")
+    };
+    assert_eq!(
+        errs,
+        vec![ValidationError::DuplicateEnv {
+            profile: "zsh".into(),
+            name: "A".into(),
+        }],
+        "one name clash, reported once"
+    );
+}
+
+#[test]
+fn a_duplicate_does_not_hide_another_problem() {
+    let shell = local("zsh");
+    let mut store = ProfileStore {
+        profiles: vec![shell.clone()],
+    };
+    let (mut ed, _) = editor(&store);
+    ed.update(EditorMsg::Select(shell.id));
+    ed.update(EditorMsg::EnvAdd);
+    ed.update(EditorMsg::EnvName(0, "A".into()));
+    ed.update(EditorMsg::EnvValue(0, "1".into()));
+    ed.update(EditorMsg::EnvAdd);
+    ed.update(EditorMsg::EnvName(1, "A".into()));
+    ed.update(EditorMsg::EnvValue(1, "2".into()));
+    ed.update(EditorMsg::EnvAdd);
+    ed.update(EditorMsg::EnvName(2, "B=C".into()));
+    ed.update(EditorMsg::EnvValue(2, "3".into()));
+    let Err(SaveError::Invalid(errs)) = ed.save(&mut store, &file()) else {
+        panic!("refused")
+    };
+    assert_eq!(
+        errs,
+        vec![
+            ValidationError::DuplicateEnv {
+                profile: "zsh".into(),
+                name: "A".into(),
+            },
+            ValidationError::EnvName {
+                profile: "zsh".into(),
+                name: "B=C".into(),
+            },
+        ],
+        "the duplicate row and the bad name are both reported"
+    );
+}
+
+#[test]
 fn names_differing_by_case_follow_the_system_rule() {
     let shell = local("zsh");
     let mut store = ProfileStore {
@@ -350,6 +488,22 @@ fn edits_mark_the_draft_changed_and_same_text_does_not() {
     assert!(!ed.dirty, "setting the same text is not a change");
     ed.update(EditorMsg::EnvValue(0, "2".into()));
     assert!(ed.dirty);
+}
+
+#[test]
+fn adding_and_removing_rows_mark_the_draft_changed() {
+    let shell = local_with_env("zsh", &[("A", "1")]);
+    let store = ProfileStore {
+        profiles: vec![shell.clone()],
+    };
+    let (mut ed, _) = editor(&store);
+    ed.update(EditorMsg::Select(shell.id));
+    ed.update(EditorMsg::EnvAdd);
+    assert!(ed.dirty, "adding a row is a change");
+    let (mut ed, _) = editor(&store);
+    ed.update(EditorMsg::Select(shell.id));
+    ed.update(EditorMsg::EnvRemove(0));
+    assert!(ed.dirty, "removing a row is a change");
 }
 
 #[test]

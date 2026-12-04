@@ -11,6 +11,22 @@ use super::EditorMsg;
 pub struct EnvRow {
     pub name: String,
     pub value: String,
+    /// The key exactly as the profile holds it, for a row loaded from a profile;
+    /// `None` for a row the editor adds. Editing a row never changes it, so a
+    /// name left as loaded keeps the key it was loaded with (see [`EnvRow::key`]).
+    pub(super) original: Option<String>,
+}
+
+impl EnvRow {
+    /// The key this row saves as: the name exactly as loaded while the name text
+    /// still is that key, otherwise the name trimmed.
+    pub(super) fn key(&self) -> &str {
+        if self.original.as_deref() == Some(self.name.as_str()) {
+            &self.name
+        } else {
+            self.name.trim()
+        }
+    }
 }
 
 /// Apply one environment row message; returns whether anything changed. An index
@@ -44,31 +60,33 @@ pub(super) fn edit(rows: &mut Vec<EnvRow>, msg: EditorMsg) -> bool {
     }
 }
 
-/// The `env` table the rows save as: a row whose trimmed name and value are both
-/// empty is dropped; otherwise the key is the name with leading and trailing
-/// whitespace trimmed and the value is exactly as typed. A row with a value and
-/// no name therefore keeps the key `""`, which the name rules report.
+/// The `env` table the rows save as: a row the editor adds whose [`EnvRow::key`]
+/// and value are both empty is dropped; a loaded row keeps its key even when it
+/// is blank (a loaded `""` key is written back as it was, and the name rules
+/// report it), unless its name was retyped, and a retyped or added name is
+/// trimmed. The value is exactly as typed, so a row with a value and no name
+/// keeps the key `""`, which the name rules report.
 pub(super) fn to_map(rows: &[EnvRow]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for row in rows {
-        if row.name.trim().is_empty() && row.value.is_empty() {
+        let retyped = row.original.as_deref() != Some(row.name.as_str());
+        if retyped && row.key().is_empty() && row.value.is_empty() {
             continue;
         }
-        map.insert(row.name.trim().to_owned(), row.value.clone());
+        map.insert(row.key().to_owned(), row.value.clone());
     }
     map
 }
 
-/// One [`ValidationError::DuplicateEnv`] for each trimmed name, over the rows
-/// [`to_map`] keeps, that clashes with an earlier row's trimmed name (named as
-/// typed in the later row), each name reported once. Rows with an empty name are
-/// not compared.
+/// One [`ValidationError::DuplicateEnv`] for each [`EnvRow::key`] that clashes
+/// with an earlier row's key, over the rows [`to_map`] keeps (named as the later
+/// row keys it), each key reported once. Rows whose key is empty are not compared.
 pub(super) fn duplicate_rows(profile: &str, rows: &[EnvRow]) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     let mut earlier: Vec<&str> = Vec::new();
     let mut reported: Vec<String> = Vec::new();
     for row in rows {
-        let name = row.name.trim();
+        let name = row.key();
         if name.is_empty() {
             continue;
         }

@@ -373,6 +373,7 @@ impl Draft {
                     .map(|(name, value)| EnvRow {
                         name: name.clone(),
                         value: value.clone(),
+                        original: Some(name.clone()),
                     })
                     .collect(),
             }),
@@ -882,7 +883,9 @@ impl EditorState {
         let mut errors: Vec<ValidationError> = Vec::new();
         for d in &self.drafts {
             if let DraftKind::Local(l) = &d.kind {
-                errors.extend(env::duplicate_rows(&d.name, &l.env));
+                // The profile as the save writes it: the trimmed name, so the
+                // rows' errors and the store's name the same profile.
+                errors.extend(env::duplicate_rows(d.name.trim(), &l.env));
             }
         }
         for e in store.validate() {
