@@ -119,6 +119,7 @@ Write the three commented tests out in full with `assert_eq!`.
 
 Rules the code must follow:
 - `from_profile` fills the rows from the map in its order (sorted by name).
+- Review ruling (2026-12-04), which overrides the next rule for loaded rows: `EnvRow` also holds `original: Option<String>` (the key as loaded), and `EnvRow::key()` returns the name untrimmed while it still equals `original`, trimmed otherwise; `to_map` and `duplicate_rows` use `key()`, and a loaded row with an unchanged name is never skipped as blank.
 - `to_map`: a row whose trimmed name and whose value are both empty is skipped; otherwise key = the name with leading and trailing whitespace trimmed, value exactly as typed. A row with an empty name and a value therefore becomes the key `""`, which Task 1's rule reports.
 - `duplicate_rows`: over the rows `to_map` keeps, one `DuplicateEnv { profile, name }` for each trimmed name that `env_names_clash` with an earlier row's trimmed name (name as typed in the later row), each name reported once. Rows with an empty name are not compared.
 - `EditorState::prepare`: collect `duplicate_rows` for every local draft and add them to the errors from `store.validate()`; skip a `DuplicateEnv` that is already there (Windows reports case clashes from both). Any error refuses the save exactly as today (`self.errors`, `Err`).

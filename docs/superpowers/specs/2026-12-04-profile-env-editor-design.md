@@ -33,7 +33,7 @@ A local profile's `env` table (extra environment variables for its shell) can on
 - On save:
   - a row whose name and value are both empty is dropped;
   - a row with a value but an empty name, a name containing `=` or a NUL character, a value containing a NUL character, or a name used by an earlier row (compared ignoring ASCII case on Windows, where `Path` and `PATH` are one variable and the PTY library keeps only one; exactly elsewhere), refuses the save, with the editor's usual problem line naming the profile and the variable in the wording of the existing problems (`profile "zsh" has a variable without a name`, `variable "A=B" of profile "zsh" cannot contain "=" or a NUL character`, `profile "zsh" has two variables named "PATH"`);
-  - names are used exactly as typed (no trimming of inner characters, no case folding); leading and trailing whitespace of a name is trimmed, a value is kept exactly.
+  - names are used exactly as typed (no trimming of inner characters, no case folding); leading and trailing whitespace of a name the user typed is trimmed, while a name loaded from the file and not retyped is written back exactly as it was (review ruling, 2026-12-04: an untouched row must never be renamed); a value is kept exactly.
 - Hand-edited files: the profile store's validation gains the same name rule (empty name, `=`, NUL), so a bad name written by hand is reported instead of failing at spawn. Builder's call, not the owner's.
 - Duplicating a profile copies its variables (it already copies the profile); shared export archives leave local profiles out as today, so nothing changes there.
 - Running tabs are not touched: variables apply to sessions started after the save, as today.
