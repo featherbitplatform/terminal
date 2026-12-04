@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 
 /// Records every call, backed by memory; `set` can be made to fail.
 #[derive(Default)]
-struct Recording {
+pub(super) struct Recording {
     inner: MemoryStore,
     removed: Mutex<Vec<ProfileId>>,
     removed_kinds: Mutex<Vec<(ProfileId, SecretKind)>>,
@@ -45,7 +45,7 @@ impl SecretStore for Recording {
 }
 
 /// A fresh, writable `profiles.toml` path.
-fn file() -> PathBuf {
+pub(super) fn file() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fbterm-editor-{}", ProfileId::new()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("profiles.toml")
@@ -73,7 +73,7 @@ fn typed_secret(ed: &EditorState, id: ProfileId) -> String {
     }
 }
 
-fn ssh(name: &str, host: &str, jump: Vec<ProfileId>) -> Profile {
+pub(super) fn ssh(name: &str, host: &str, jump: Vec<ProfileId>) -> Profile {
     Profile {
         icon: None,
         id: ProfileId::new(),
@@ -93,7 +93,7 @@ fn ssh(name: &str, host: &str, jump: Vec<ProfileId>) -> Profile {
     }
 }
 
-fn local(name: &str) -> Profile {
+pub(super) fn local(name: &str) -> Profile {
     Profile {
         icon: None,
         id: ProfileId::new(),
@@ -111,7 +111,7 @@ fn local(name: &str) -> Profile {
     }
 }
 
-fn editor(store: &ProfileStore) -> (EditorState, Arc<Recording>) {
+pub(super) fn editor(store: &ProfileStore) -> (EditorState, Arc<Recording>) {
     let secrets = Arc::new(Recording::default());
     (EditorState::new(store, secrets.clone(), None), secrets)
 }

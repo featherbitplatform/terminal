@@ -13,12 +13,16 @@ use std::sync::Arc;
 use fbterm_config::{
     AccentStyle, AuthMethod, ConfigError, LocalProfile, Profile, ProfileId, ProfileKind,
     ProfileStore, Rgb, SshProfile, StartMode, TunnelDef, TunnelKind, ValidationError,
+    env_names_clash,
 };
 use fbterm_secrets::{SecretChange, SecretKind, SecretStore, Zeroizing};
 
 use crate::redact::Redacted;
+use env::EnvRow;
 
 mod duplicate;
+mod env;
+mod env_view;
 mod ssh_view;
 pub mod view;
 
@@ -104,6 +108,14 @@ pub enum EditorMsg {
     Program(String),
     Args(String),
     Cwd(String),
+    /// Append an empty environment row (local profiles).
+    EnvAdd,
+    /// Remove the environment row at that index.
+    EnvRemove(usize),
+    /// Set the name of the environment row at that index.
+    EnvName(usize, String),
+    /// Set the value of the environment row at that index.
+    EnvValue(usize, String),
     TunnelAdd,
     TunnelRemove(usize),
     TunnelName(usize, String),
@@ -288,7 +300,10 @@ pub struct LocalDraft {
     pub args_text: String,
     args: Vec<String>,
     pub cwd: String,
-    env: BTreeMap<String, String>,
+    /// The profile's environment variables as rows, in the file's order (sorted by
+    /// name). The saved table is [`env::to_map`]; duplicates are the rows' problem
+    /// until a save is refused.
+    env: Vec<EnvRow>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -352,7 +367,15 @@ impl Draft {
                     .as_ref()
                     .map(|c| c.display().to_string())
                     .unwrap_or_default(),
-                env: l.env.clone(),
+                env: l
+                    .env
+                    .iter()
+                    .map(|(name, value)| EnvRow {
+                        name: name.clone(),
+                        value: value.clone(),
+                        original: Some(name.clone()),
+                    })
+                    .collect(),
             }),
             ProfileKind::Ssh(s) => {
                 let (auth, key_path, key_passphrase) = match &s.auth {
@@ -401,7 +424,7 @@ impl Draft {
                 cwd: Some(l.cwd.trim())
                     .filter(|c| !c.is_empty())
                     .map(PathBuf::from),
-                env: l.env.clone(),
+                env: env::to_map(&l.env),
             }),
             DraftKind::Ssh(s) => ProfileKind::Ssh(SshProfile {
                 host: s.host.trim().to_owned(),
@@ -778,7 +801,7 @@ impl EditorState {
                 args_text: String::new(),
                 args: Vec::new(),
                 cwd: String::new(),
-                env: BTreeMap::new(),
+                env: Vec::new(),
             }),
         )
     }
@@ -852,7 +875,36 @@ impl EditorState {
         let store = ProfileStore {
             profiles: self.drafts.iter().map(Draft::to_profile).collect(),
         };
-        let errors = store.validate();
+        // A duplicate row is a problem only the rows know: the saved table cannot
+        // hold two of them, and the rows keep both until the save is refused. The
+        // store checks the table the rows save to and names its later key, so a
+        // clash both find (Windows counts names differing by case as one) keeps the
+        // rows' wording, the later row as typed.
+        let mut errors: Vec<ValidationError> = Vec::new();
+        for d in &self.drafts {
+            if let DraftKind::Local(l) = &d.kind {
+                // The profile as the save writes it: the trimmed name, so the
+                // rows' errors and the store's name the same profile.
+                errors.extend(env::duplicate_rows(d.name.trim(), &l.env));
+            }
+        }
+        for e in store.validate() {
+            let reported = match &e {
+                ValidationError::DuplicateEnv { profile, name } => errors.iter().any(|seen| {
+                    matches!(
+                        seen,
+                        ValidationError::DuplicateEnv {
+                            profile: p,
+                            name: n,
+                        } if p == profile && env_names_clash(n, name)
+                    )
+                }),
+                _ => false,
+            };
+            if !reported {
+                errors.push(e);
+            }
+        }
         if !errors.is_empty() {
             self.errors = errors.clone();
             return Err(errors);
@@ -1196,6 +1248,13 @@ fn edit(d: &mut Draft, msg: EditorMsg) -> bool {
             l.args_text = v;
         }
         (EditorMsg::Cwd(v), DraftKind::Local(l)) => l.cwd = v,
+        (
+            m @ (EditorMsg::EnvAdd
+            | EditorMsg::EnvRemove(_)
+            | EditorMsg::EnvName(..)
+            | EditorMsg::EnvValue(..)),
+            DraftKind::Local(l),
+        ) => return env::edit(&mut l.env, m),
         _ => return false,
     }
     true
@@ -1203,6 +1262,8 @@ fn edit(d: &mut Draft, msg: EditorMsg) -> bool {
 
 #[cfg(test)]
 mod duplicate_tests;
+#[cfg(test)]
+mod env_tests;
 #[cfg(test)]
 mod job_tests;
 #[cfg(test)]

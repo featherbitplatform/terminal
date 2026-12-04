@@ -132,6 +132,40 @@ pub struct LocalProfile {
     pub env: BTreeMap<String, String>,
 }
 
+/// Why a variable name of a local profile cannot be used as written.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum EnvNameProblem {
+    /// The name is empty or only whitespace.
+    Empty,
+    /// The name contains `=` or a NUL character.
+    Forbidden,
+}
+
+/// What is wrong with a variable name, if anything: a table key becomes
+/// `name = value`, so `=` and NUL cannot appear in it, and a blank name leaves
+/// the variable without one.
+pub fn env_name_problem(name: &str) -> Option<EnvNameProblem> {
+    if name.trim().is_empty() {
+        Some(EnvNameProblem::Empty)
+    } else if name.contains('=') || name.contains('\0') {
+        Some(EnvNameProblem::Forbidden)
+    } else {
+        None
+    }
+}
+
+/// Whether two variable names name the same variable, equal or equal ignoring
+/// ASCII case when `ignore_case` (Windows' environment is case-insensitive).
+pub fn same_env_name(a: &str, b: &str, ignore_case: bool) -> bool {
+    a == b || (ignore_case && a.eq_ignore_ascii_case(b))
+}
+
+/// Whether two variable names clash on this system: they are the same variable
+/// there, so one saved table cannot hold both.
+pub fn env_names_clash(a: &str, b: &str) -> bool {
+    same_env_name(a, b, cfg!(windows))
+}
+
 fn default_port() -> u16 {
     22
 }
