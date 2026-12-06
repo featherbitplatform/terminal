@@ -119,17 +119,22 @@ lines="$(jq -r '.data[0].totals.lines.percent' <<<"$report_summary")"
 functions="$(jq -r '.data[0].totals.functions.percent' <<<"$report_summary")"
 regions="$(jq -r '.data[0].totals.regions.percent' <<<"$report_summary")"
 
-# Per-crate line coverage from the same run's full report: group the
-# per-file entries by the crates/<name>/ part of their file name and sum the
+# Per-crate line coverage from the same report the totals come from: the
+# --summary-only JSON carries .data[0].files[] too, and the full JSON would add
+# per-file segments and functions (tens of MB, through a shell variable). The
+# repo root is trimmed off each file name first (a literal trim, so a checkout
+# whose own path contains a crates/ directory component cannot group the files
+# under the wrong name), and the rest by its crates/<name>/ part, summing the
 # covered and total lines of each crate. One "crate<TAB>count<TAB>covered"
 # row per crate, sorted by name.
-report_files="$(cargo llvm-cov report --json)"
-crate_rows="$(jq -r '
+crate_rows="$(jq -r --arg root "$REPO_ROOT" '
   [ .data[0].files[]
-    | select((.filename // "") | test("(^|/)crates/[^/]+/"))
-    | { crate: ((.filename // "") | capture("crates/(?<c>[^/]+)/") | .c),
-        count: (.summary.lines.count // 0),
-        covered: (.summary.lines.covered // 0) } ]
+    | . as $file
+    | (($file.filename // "") | ltrimstr($root + "/"))
+    | select(startswith("crates/"))
+    | { crate: split("/")[1],
+        count: ($file.summary.lines.count // 0),
+        covered: ($file.summary.lines.covered // 0) } ]
   | group_by(.crate)
   | map({ crate: .[0].crate,
           count: ([.[].count] | add),
@@ -137,12 +142,15 @@ crate_rows="$(jq -r '
   | sort_by(.crate)
   | .[]
   | "\(.crate)\t\(.count)\t\(.covered)"
-' <<<"$report_files")"
+' <<<"$report_summary")"
 
 # Renders the rows as "crate: P%" (or "unknown" when a crate has no lines at
 # all, where the percent would be a division by zero).
 crate_table() { # crate_table
   local crate count covered pct
+  # No row at all (no file matched crates/): the while loop below would still
+  # run once on the empty here-string and print ": unknown".
+  [ -n "$crate_rows" ] || return 0
   while IFS=$'\t' read -r crate count covered; do
     if [ "${count:-0}" -gt 0 ]; then
       pct="$(round1 "$(awk -v c="$covered" -v n="$count" 'BEGIN { printf "%.6f", c * 100 / n }')")"
@@ -161,8 +169,10 @@ else
 fi
 
 table="$(crate_table)"
-echo "per-crate line coverage:"
-printf '%s\n' "$table"
+if [ -n "$table" ]; then
+  echo "per-crate line coverage:"
+  printf '%s\n' "$table"
+fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
@@ -171,14 +181,16 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     summary_line lines "$lines"
     summary_line functions "$functions"
     summary_line regions "$regions"
-    echo
-    echo "### Per-crate line coverage"
-    echo
-    echo "| crate | line coverage |"
-    echo "| --- | --- |"
-    # "crate: P%" rows from crate_table as markdown table rows.
-    while read -r row; do
-      printf '| %s |\n' "${row/: / | }"
-    done <<<"$table"
+    if [ -n "$table" ]; then
+      echo
+      echo "### Per-crate line coverage"
+      echo
+      echo "| crate | line coverage |"
+      echo "| --- | --- |"
+      # "crate: P%" rows from crate_table as markdown table rows.
+      while read -r row; do
+        printf '| %s |\n' "${row/: / | }"
+      done <<<"$table"
+    fi
   } >>"$GITHUB_STEP_SUMMARY"
 fi
