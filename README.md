@@ -1,3 +1,5 @@
+<img src="website/static/img/icon.png" alt="featherbit terminal icon" width="96" align="right">
+
 # featherbit terminal
 
 A native, SSH-first terminal emulator for macOS, Linux and Windows, written in Rust. It stays fast and light with many sessions open: twenty tabs with full scrollback take about 123 MB of memory.

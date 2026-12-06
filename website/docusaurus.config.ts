@@ -5,7 +5,7 @@ import type * as Preset from '@docusaurus/preset-classic';
 const config: Config = {
   title: 'featherbit terminal',
   tagline: 'A native terminal for people who live in many SSH sessions.',
-  favicon: 'img/featherbit-favicon.png',
+  favicon: 'img/icon.png',
 
   future: {
     v4: true,
@@ -49,8 +49,8 @@ const config: Config = {
     navbar: {
       title: 'featherbit terminal',
       logo: {
-        alt: 'featherbit logo',
-        src: 'img/featherbit-mark.png',
+        alt: 'featherbit terminal icon',
+        src: 'img/icon.png',
       },
       items: [
         {
