@@ -11,11 +11,13 @@ python3 -c "import PIL" 2>/dev/null || { echo "make-site-icon.sh needs python3 w
 root="$(cd "$(dirname "$0")/.." && pwd)"
 mark="${1:-$root/../design-system-v2/assets/featherbit-mark.png}"
 [[ -f "$mark" ]] || { echo "mark not found: $mark" >&2; exit 1; }
+sign="$root/dev/assets/icon-prompt-sign.png"
+[[ -f "$sign" ]] || { echo "sign not found: $sign" >&2; exit 1; }
 out="$root/website/static/img/icon.png"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-python3 "$root/dev/icon_master.py" "$mark" "$root/dev/assets/icon-prompt-sign.png" "$work/master.png" full
+python3 "$root/dev/icon_master.py" "$mark" "$sign" "$work/master.png" full
 
 python3 - "$work/master.png" "$out" <<'PY'
 import sys

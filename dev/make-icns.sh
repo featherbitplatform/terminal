@@ -11,6 +11,8 @@ python3 -c "import PIL" 2>/dev/null || { echo "make-icns.sh needs python3 with P
 root="$(cd "$(dirname "$0")/.." && pwd)"
 mark="${1:-$root/../design-system-v2/assets/featherbit-mark.png}"
 [[ -f "$mark" ]] || { echo "mark not found: $mark" >&2; exit 1; }
+sign="$root/dev/assets/icon-prompt-sign.png"
+[[ -f "$sign" ]] || { echo "sign not found: $sign" >&2; exit 1; }
 out="$root/crates/fbterm/macos/fbterm.icns"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -18,7 +20,7 @@ iconset="$work/fbterm.iconset"
 mkdir -p "$iconset"
 
 # 1024 master on the macOS icon grid: an 824px tile in a 1024 canvas.
-python3 "$root/dev/icon_master.py" "$mark" "$root/dev/assets/icon-prompt-sign.png" "$work/master.png" inset
+python3 "$root/dev/icon_master.py" "$mark" "$sign" "$work/master.png" inset
 
 for s in 16 32 128 256 512; do
   sips -z "$s" "$s" "$work/master.png" --out "$iconset/icon_${s}x${s}.png" >/dev/null
