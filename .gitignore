@@ -1,6 +1,7 @@
 /target
 /website/node_modules
 /website/build
+/website/static/coverage
 .superpowers/
 *.dmg
 /website/.docusaurus
