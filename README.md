@@ -4,7 +4,7 @@
 
 A native, SSH-first terminal emulator for macOS, Linux and Windows, written in Rust. It stays fast and light with many sessions open: twenty tabs with full scrollback take about 123 MB of memory.
 
-![CI](https://github.com/featherbitplatform/terminal/actions/workflows/ci.yml/badge.svg) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
+![CI](https://github.com/featherbitplatform/terminal/actions/workflows/ci.yml/badge.svg) [![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Fterminal%2Fcoverage%2Fbadge.json)](https://featherbitplatform.github.io/terminal/coverage/html/) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 ![The quick-launch palette over a local shell, listing SSH profiles with their jump hosts](docs/images/palette.png)
 
