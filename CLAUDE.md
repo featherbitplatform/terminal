@@ -69,6 +69,7 @@ bash dev/make-linux-icons.sh [mark.png]  # regenerate crates/fbterm/linux/icons/
 pwsh dev/package-windows.ps1 <version>   # .msi into target/dist/ (Windows x86-64; needs cargo-wix and WiX Toolset v3)
 pwsh dev/smoke-windows.ps1 target/dist <version>   # install, run --version, uninstall keeps the config, reinstall (as admin, clean machine)
 bash dev/make-windows-icon.sh [mark.png] # regenerate crates/fbterm/windows/fbterm.ico (needs Pillow)
+bash dev/make-site-icon.sh [mark.png]    # regenerate website/static/img/icon.png, the icon of the docs site and README (needs Pillow)
 bash dev/release-version.sh              # resolve the release version; refuses a tag that is not v<workspace version> (dev/test-release-version.sh tests it)
 cd website && npm start                  # docs dev server; `npm run build` builds (fails on broken links)
 ```
