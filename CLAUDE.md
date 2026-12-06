@@ -51,6 +51,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny --all-features check
 
+# Line coverage as CI runs it (needs cargo-llvm-cov and llvm-tools:
+# cargo install cargo-llvm-cov --locked && rustup component add llvm-tools-preview);
+# CI publishes the HTML report and the badge on the docs site from main
+bash dev/coverage.sh target/coverage
+
 # Live SSH tests (CI job "ssh live tests"; needs Docker)
 docker compose -f dev/ssh-test/compose.yaml up -d && dev/ssh-test/wait-ready.sh
 FBTERM_TEST_SSH=1 cargo test -p fbterm-session --test ssh_live

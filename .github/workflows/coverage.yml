@@ -1,0 +1,56 @@
+# Rust line coverage with cargo-llvm-cov. Called by ci.yml (pull requests)
+# and docs.yml (its report and the badge are published on the docs site).
+name: coverage
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  coverage:
+    name: coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    # A hung test must not hold a runner for the default six hours.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # The same build dependencies the check job in ci.yml installs on Linux:
+      # iced and winit link xkbcommon, wayland and dbus. The workspace tests
+      # need no virtual display (the check job runs the same `cargo test
+      # --workspace` without one) and no environment beyond the cache-friendly
+      # defaults; the live SSH tests are gated on FBTERM_TEST_SSH, which this
+      # run does not set, so no containers are needed here either.
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Measure coverage
+        run: bash dev/coverage.sh coverage-out
+
+      # The upload runs even when the measure step failed, so a partial result
+      # is never lost; the upload tolerates an empty folder.
+      - name: Upload coverage report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage-out
+          if-no-files-found: ignore
