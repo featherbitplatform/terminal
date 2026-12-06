@@ -2,6 +2,12 @@
 
 All notable changes to featherbit terminal (`fbterm`). The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each version links to its GitHub release, where the downloads are.
 
+## [0.14.0] - 2026-12-06
+
+### Changed
+
+- A new application icon: the featherbit mark with a prompt sign on a dark tile. On Windows the tile now fills the whole square, where the icon looked small beside others. The documentation site and the README show the same icon ([#129](https://github.com/featherbitplatform/terminal/pull/129)).
+
 ## [0.13.0] - 2026-12-04
 
 ### Added
@@ -279,6 +285,7 @@ The first release: the daily driver milestone, macOS only.
 - Compact scrollback history: a live `scrollback_lines` setting with a Settings confirmation, and memory given back when tabs close ([#2](https://github.com/featherbitplatform/terminal/pull/2)).
 - Unsigned macOS `.dmg` packaging and the release workflow ([#1](https://github.com/featherbitplatform/terminal/pull/1)).
 
+[0.14.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.0
 [0.13.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.13.0
 [0.12.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.12.0
 [0.11.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.11.0
