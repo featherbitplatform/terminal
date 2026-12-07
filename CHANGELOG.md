@@ -2,6 +2,12 @@
 
 All notable changes to featherbit terminal (`fbterm`). The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each version links to its GitHub release, where the downloads are.
 
+## [0.14.2] - 2026-12-07
+
+### Security
+
+- `serde_json` moves from 1.0.154 to 1.0.157, which fixes two advisories published on 2026-12-07: a stack overflow when parsing crafted JSON (RUSTSEC-2026-0650) and a raw value that skips validation (RUSTSEC-2026-0649) ([#135](https://github.com/featherbitplatform/terminal/pull/135)).
+
 ## [0.14.1] - 2026-12-06
 
 No change to the application.
@@ -293,6 +299,7 @@ The first release: the daily driver milestone, macOS only.
 - Compact scrollback history: a live `scrollback_lines` setting with a Settings confirmation, and memory given back when tabs close ([#2](https://github.com/featherbitplatform/terminal/pull/2)).
 - Unsigned macOS `.dmg` packaging and the release workflow ([#1](https://github.com/featherbitplatform/terminal/pull/1)).
 
+[0.14.2]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.2
 [0.14.1]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.1
 [0.14.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.0
 [0.13.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.13.0
