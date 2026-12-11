@@ -236,6 +236,9 @@ pub(crate) enum Message {
     CloseRequested(window::Id),
     /// A window was resized (or has just reported its size).
     WindowResized(window::Id, iced::Size),
+    /// The window is entering or has left native fullscreen: ask for its mode
+    /// (see [`crate::fullscreen`]).
+    FullscreenMoved(window::Id),
     /// The OS scale factor of a window (asked when it opens, and on a change).
     WindowScale(window::Id, f32),
     /// A window's mode, asked after a resize (entering or leaving full screen resizes).
@@ -352,6 +355,8 @@ pub struct App {
     pub(crate) events: EventSink,
     pub(crate) receiver: EventReceiver,
     pub(crate) visibility: visibility::Changes,
+    /// Windows entering and leaving native fullscreen (see [`crate::fullscreen`]).
+    pub(crate) fullscreen_changes: crate::fullscreen::Changes,
     /// Terminal windows that cannot be seen (see [`crate::visibility`]).
     pub(crate) occluded: std::collections::HashSet<window::Id>,
     pub(crate) display: display_rate::Changes,
@@ -813,6 +818,7 @@ impl App {
             events,
             receiver: EventReceiver::new(rx),
             visibility: visibility::Changes::new(),
+            fullscreen_changes: crate::fullscreen::Changes::new(),
             occluded: Default::default(),
             display: display_rate::Changes::new(),
             display_rates: HashMap::new(),
@@ -1057,6 +1063,10 @@ impl App {
             }),
             Subscription::run_with(self.visibility.clone(), visibility::stream)
                 .map(|(id, visible)| Message::WindowVisible(id, visible)),
+            // A window can go fullscreen without a resize, so the resizes' mode queries are
+            // not enough (see `crate::fullscreen`).
+            Subscription::run_with(self.fullscreen_changes.clone(), crate::fullscreen::stream)
+                .map(Message::FullscreenMoved),
             Subscription::run_with(self.display.clone(), display_rate::stream)
                 .map(|(id, hz)| Message::DisplayRate(id, hz)),
         ];
@@ -1276,6 +1286,7 @@ impl App {
                     decorations,
                     window::scale_factor(id).map(move |s| Message::WindowScale(id, s)),
                     chrome::system_corners(id),
+                    crate::fullscreen::watch(id, &self.fullscreen_changes),
                 ])
             }
             Message::WindowVisible(id, visible) => {
@@ -1432,6 +1443,7 @@ impl App {
                     self.sync_all_shell_tunnels();
                 }
                 visibility::unwatch(id);
+                crate::fullscreen::unwatch(id);
                 display_rate::unwatch(id);
                 if self.display_rates.remove(&id).is_some() {
                     self.update_output_rate();
@@ -1567,6 +1579,7 @@ impl App {
                 let drawn = self.chrome.get().draws_controls();
                 Task::batch([self.window_resized(id, size), query_mode(id, drawn)])
             }
+            Message::FullscreenMoved(id) => query_mode(id, self.chrome.get().draws_controls()),
             Message::WindowMode(id, mode) => {
                 let fullscreen = mode == window::Mode::Fullscreen;
                 if fullscreen_changed(&mut self.fullscreen, id, fullscreen) {
