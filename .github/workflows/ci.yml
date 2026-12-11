@@ -93,6 +93,12 @@ jobs:
 
   # cargo-deny runs in security.yml (job cargo-deny), which also re-scans weekly.
 
+  # Coverage on pull requests only; on pushes to main the docs workflow runs
+  # the same job and publishes the report and the badge on the docs site.
+  coverage:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/coverage.yml
+
   ssh-live:
     name: ssh live tests
     runs-on: ubuntu-latest

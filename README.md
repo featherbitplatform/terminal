@@ -4,7 +4,7 @@
 
 A native, SSH-first terminal emulator for macOS, Linux and Windows, written in Rust. It stays fast and light with many sessions open: twenty tabs with full scrollback take about 123 MB of memory.
 
-![CI](https://github.com/featherbitplatform/terminal/actions/workflows/ci.yml/badge.svg) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
+![CI](https://github.com/featherbitplatform/terminal/actions/workflows/ci.yml/badge.svg) [![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Fterminal%2Fcoverage%2Fbadge.json)](https://featherbitplatform.github.io/terminal/coverage/html/) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 ![The quick-launch palette over a local shell, listing SSH profiles with their jump hosts](docs/images/palette.png)
 
@@ -40,9 +40,9 @@ Requires a recent stable Rust toolchain (edition 2024).
 ```bash
 cargo run -p fbterm            # build and run
 cargo test --workspace         # tests
-bash dev/package-macos.sh 0.14.0 # universal .app and .dmg into target/dist/ (macOS only)
-bash dev/package-linux.sh 0.14.0 x86_64  # .deb, .rpm, .tar.gz (Linux; see the script)
-pwsh dev/package-windows.ps1 0.14.0     # .msi (Windows)
+bash dev/package-macos.sh 0.14.2 # universal .app and .dmg into target/dist/ (macOS only)
+bash dev/package-linux.sh 0.14.2 x86_64  # .deb, .rpm, .tar.gz (Linux; see the script)
+pwsh dev/package-windows.ps1 0.14.2     # .msi (Windows)
 ```
 
 The code builds and tests on macOS, Linux and Windows, and releases ship for all three. Terminal emulation comes from [feathercritty](https://github.com/featherbitplatform/feathercritty), our fork of the `alacritty_terminal` crate.

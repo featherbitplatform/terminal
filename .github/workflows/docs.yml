@@ -18,12 +18,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Coverage on pushes to main (and manual runs) only; the report and the badge
+  # land in website/static/coverage and ship with the site. Pull requests run
+  # the same job from ci.yml instead, without publishing anything.
+  coverage:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/coverage.yml
+
   # Builds the site on every run. Broken links fail the build
   # (onBrokenLinks: 'throw'), so pull requests catch them before merge.
+  # Runs even when coverage failed or was skipped (a pull request), so a
+  # coverage hiccup never blocks the site build.
   build:
+    needs: coverage
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # The coverage artifact exists only when the coverage job ran (not on a
+      # pull request); a failed coverage leaves the folder empty, hence the
+      # continue-on-error and the fallback badge below.
+      - name: Download coverage report
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage
+          path: website/static/coverage
+
+      # Keeps the badge URL alive even when the coverage run left no badge
+      # (a failed measure step, or an artifact upload that found nothing).
+      - name: Write fallback coverage badge
+        if: github.event_name != 'pull_request'
+        run: |
+          if [ ! -f website/static/coverage/badge.json ]; then
+            printf '{"schemaVersion":1,"label":"coverage","message":"unknown","color":"lightgrey"}\n' >website/static/coverage/badge.json
+          fi
 
       - name: Node
         uses: actions/setup-node@v4
@@ -45,9 +78,11 @@ jobs:
           path: website/build
 
   # Deploys only from main (on push, or a manual run on main). Requires GitHub Pages with
-  # source "GitHub Actions" in the repository settings.
+  # source "GitHub Actions" in the repository settings. The status function is explicit
+  # (!cancelled()): the implicit success() would skip the deploy when the coverage job
+  # failed, and the site (with its fallback badge) should ship anyway.
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
