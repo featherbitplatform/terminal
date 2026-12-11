@@ -100,6 +100,7 @@ mod export;
 mod file_drop;
 mod file_panel;
 mod find;
+mod fullscreen;
 mod key_log;
 mod keys;
 mod layout;
