@@ -2,6 +2,16 @@
 
 All notable changes to featherbit terminal (`fbterm`). The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each version links to its GitHub release, where the downloads are.
 
+## [0.14.3] - 2026-12-11
+
+### Fixed
+
+- macOS: a window that was first enlarged to fill the screen and then made fullscreen kept a grey band across its top, which covered the tab bar and the top of the content. On a screen where the filled window is already as large as the fullscreen one, fbterm did not notice the change. It now does, and the band is gone ([#138](https://github.com/featherbitplatform/terminal/pull/138)).
+
+### Security
+
+- `p521` moves from 0.14.0 to 0.14.1, which fixes an advisory published on 2026-12-11: private keys used with some of its signing functions could leak (RUSTSEC-2026-0662). The crate comes with the SSH and encryption libraries ([#139](https://github.com/featherbitplatform/terminal/pull/139)).
+
 ## [0.14.2] - 2026-12-07
 
 ### Security
@@ -299,6 +309,7 @@ The first release: the daily driver milestone, macOS only.
 - Compact scrollback history: a live `scrollback_lines` setting with a Settings confirmation, and memory given back when tabs close ([#2](https://github.com/featherbitplatform/terminal/pull/2)).
 - Unsigned macOS `.dmg` packaging and the release workflow ([#1](https://github.com/featherbitplatform/terminal/pull/1)).
 
+[0.14.3]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.3
 [0.14.2]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.2
 [0.14.1]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.1
 [0.14.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.0
