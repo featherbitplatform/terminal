@@ -571,8 +571,11 @@ mod tests {
         // On macOS each change is one call to AppKit; nothing when nothing changes.
         let call = usize::from(cfg!(target_os = "macos"));
         // Opening a window leaves it movable: one task reads the window's scale, and on
-        // macOS one more rounds its corners.
-        assert_eq!(app.update(Message::AnyWindowOpened(w)).units(), 1 + call);
+        // macOS one more rounds its corners and another watches it go fullscreen.
+        assert_eq!(
+            app.update(Message::AnyWindowOpened(w)).units(),
+            1 + 2 * call
+        );
         let over = |app: &mut App, over| {
             app.update(Message::TitleBar(w, BarAction::PointerOverWidget(over)))
                 .units()
@@ -615,9 +618,9 @@ mod tests {
         chrome::record_created(fine, Chrome::Native);
         let _ = app.fall_back_to_system_chrome();
         assert_eq!(app.chrome.get(), Chrome::Native);
-        // Every opened window reads its scale (one task, plus the macOS corner rounding);
-        // `late` also gets its decorations.
-        let open = 1 + usize::from(cfg!(target_os = "macos"));
+        // Every opened window reads its scale (one task, plus the macOS corner rounding and
+        // fullscreen watch); `late` also gets its decorations.
+        let open = 1 + 2 * usize::from(cfg!(target_os = "macos"));
         assert_eq!(app.update(Message::AnyWindowOpened(late)).units(), open + 1);
         assert_eq!(app.update(Message::AnyWindowOpened(fine)).units(), open);
         assert!(app.open_windows.contains(&late) && app.open_windows.contains(&fine));
