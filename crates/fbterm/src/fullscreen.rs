@@ -4,8 +4,10 @@
 //! a reliable sign: a window zoomed to fill a screen whose fullscreen area has the same size
 //! (the Dock hidden, the menu bar in the band beside the camera housing) goes fullscreen
 //! without one, and would keep its windowed chrome there. iced 0.14 reports no fullscreen
-//! events, so on macOS each window observes AppKit's fullscreen notifications itself.
-//! Elsewhere only the resizes report.
+//! events, so on macOS each window observes AppKit's fullscreen notifications itself and the
+//! app asks for the mode again on each (a notification is a reason to ask, never the answer:
+//! an entry the system gives up on posts nothing more, and the later ask then finds the window
+//! still windowed). Elsewhere only the resizes report.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -15,8 +17,8 @@ use iced::{Task, window};
 use parking_lot::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-/// A window is entering fullscreen (`true`) or has left it (`false`).
-pub(crate) type Change = (window::Id, bool);
+/// A window is entering fullscreen or has left it.
+pub(crate) type Change = window::Id;
 
 /// Fullscreen changes from every window, delivered to the update loop by one subscription.
 #[derive(Clone)]
@@ -48,15 +50,6 @@ pub(crate) fn stream(changes: &Changes) -> impl Stream<Item = Change> + use<> {
         let change = rx.recv().await?;
         Some((change, Some(rx)))
     })
-}
-
-/// The mode a [`Change`] reports, as a mode query would.
-pub(crate) fn mode(fullscreen: bool) -> window::Mode {
-    if fullscreen {
-        window::Mode::Fullscreen
-    } else {
-        window::Mode::Windowed
-    }
 }
 
 /// Start reporting the fullscreen changes of window `id`, which has just opened.
@@ -112,16 +105,15 @@ mod mac {
         o.as_ref()
     }
 
-    /// Report `fullscreen` for window `id` whenever `ns_window` posts `name`.
+    /// Report window `id` whenever `ns_window` posts `name`.
     fn observe(
         id: window::Id,
         ns_window: &NSWindow,
         name: &NSNotificationName,
-        fullscreen: bool,
         tx: UnboundedSender<Change>,
     ) -> Observer {
         let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-            let _ = tx.send((id, fullscreen));
+            let _ = tx.send(id);
         });
         // SAFETY: the observed object is an NSWindow, matching the notification; with no
         // queue the block runs on the posting (main) thread, where it is only ever used.
@@ -140,8 +132,9 @@ mod mac {
         let Some(ns_window) = crate::chrome::ns_window(w) else {
             return;
         };
-        // Entering is reported as it starts, so the windowed chrome is gone before the
-        // window is shown fullscreen; leaving once it is over, so it comes back to a window.
+        // Entering is reported as it starts (the window library already answers fullscreen
+        // then), so the windowed chrome is gone before the window is shown fullscreen;
+        // leaving once it is over, so it comes back to a window.
         // SAFETY: the notification names are AppKit's constants.
         let (entering, left) = unsafe {
             (
@@ -150,8 +143,8 @@ mod mac {
             )
         };
         let observers = [
-            observe(id, &ns_window, entering, true, tx.clone()),
-            observe(id, &ns_window, left, false, tx),
+            observe(id, &ns_window, entering, tx.clone()),
+            observe(id, &ns_window, left, tx),
         ];
         if let Some(old) = OBSERVERS.with(|o| o.borrow_mut().insert(id, observers)) {
             remove(&old);
@@ -173,16 +166,5 @@ mod mac {
             // SAFETY: `observer` was returned by addObserverForName on the default center.
             unsafe { center.removeObserver(any(observer)) };
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_change_reports_the_mode_a_query_would() {
-        assert_eq!(mode(true), window::Mode::Fullscreen);
-        assert_eq!(mode(false), window::Mode::Windowed);
     }
 }
