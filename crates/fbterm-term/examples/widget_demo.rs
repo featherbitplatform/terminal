@@ -107,6 +107,7 @@ fn pane(sample: String, focused: bool, accent: Option<Rgb>) -> Pane {
             font: Font::MONOSPACE,
             font_size: 14.0,
             accent,
+            scrollbar_margin: None,
             focused,
             background_opacity: 1.0,
             scale: 1.0,
