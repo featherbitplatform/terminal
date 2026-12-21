@@ -2,6 +2,12 @@
 
 All notable changes to featherbit terminal (`fbterm`). The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Each version links to its GitHub release, where the downloads are.
 
+## [0.15.0] - 2026-12-21
+
+### Added
+
+- Terminal panes have a scrollbar. It appears at the right edge of a pane that has history, while the pointer is over the pane or the view is scrolled up. Drag it to move through the history, or click above or below the thumb to move one page. It takes its color from the pane's color scheme, and it is not shown while a full-screen program is running ([#142](https://github.com/featherbitplatform/terminal/pull/142)).
+
 ## [0.14.3] - 2026-12-11
 
 ### Fixed
@@ -309,6 +315,7 @@ The first release: the daily driver milestone, macOS only.
 - Compact scrollback history: a live `scrollback_lines` setting with a Settings confirmation, and memory given back when tabs close ([#2](https://github.com/featherbitplatform/terminal/pull/2)).
 - Unsigned macOS `.dmg` packaging and the release workflow ([#1](https://github.com/featherbitplatform/terminal/pull/1)).
 
+[0.15.0]: https://github.com/featherbitplatform/terminal/releases/tag/v0.15.0
 [0.14.3]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.3
 [0.14.2]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.2
 [0.14.1]: https://github.com/featherbitplatform/terminal/releases/tag/v0.14.1

@@ -619,6 +619,7 @@ impl SchemesState {
         let Some(d) = self.selected_draft() else {
             return TerminalStyle {
                 scale,
+                scrollbar_margin: None,
                 ..base.clone()
             };
         };
@@ -633,6 +634,7 @@ impl SchemesState {
             }),
             font_size: d.font_size.map_or(base.font_size, |s| s.clamp(lo, hi)),
             accent: None,
+            scrollbar_margin: None,
             focused: false,
             background_opacity: 1.0,
             scale,

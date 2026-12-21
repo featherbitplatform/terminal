@@ -41,6 +41,7 @@ pub(crate) fn terminal_style(settings: &Settings) -> TerminalStyle {
         font: Font::with_name(intern(&settings.font_family)),
         font_size: settings.font_size,
         accent: None,
+        scrollbar_margin: None,
         focused: true,
         // The window paints the default background (with the padding around the grid) at
         // `background_opacity`; see `window::view`.
@@ -84,6 +85,7 @@ impl App {
                 && !self.file_panels.has_focus(wid)
                 && !self.tunnels_panels.has_focus(wid),
             accent: None,
+            scrollbar_margin: Some(2.0),
             // The window's own scale: a pane moved to another display tells its program new pixels.
             // Until the window reports one, 0.0 tells the view to report no grid at all, so a new
             // pane's cells are never measured with an assumed factor (see `Terminal::hold_until_sized`).

@@ -164,6 +164,7 @@ fn default_panes_use_graphite_unchanged() {
         font: Font::with_name("Geist Mono"),
         font_size: app.settings.font_size,
         accent: None,
+        scrollbar_margin: Some(2.0),
         focused: s.focused,
         background_opacity: 0.0,
         // This fixture's window has not reported a display yet. Until it does, the pane is told
