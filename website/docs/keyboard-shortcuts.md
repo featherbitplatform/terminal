@@ -16,6 +16,8 @@ On macOS the shortcuts use `Cmd`, and `Option` only for moving between panes; ne
 
 Select text by dragging with the mouse (double-click selects a word, triple-click a line, `Shift`+click extends the selection). Dragging past the top or bottom edge of the pane keeps the selection growing while the history scrolls under it, so you can select more than one screen of output; letting go stops the scrolling and leaves the view where you dragged it.
 
+A pane with history shows a scrollbar at its right edge while the pointer is over it or the view is scrolled up. Dragging the scrollbar moves through the history, and clicking above or below the thumb moves one page. It is not shown while a full-screen program is running.
+
 | Action | macOS | Linux and Windows |
 | --- | --- | --- |
 | Copy the selection | `Cmd+C` | `Ctrl+Shift+C` |

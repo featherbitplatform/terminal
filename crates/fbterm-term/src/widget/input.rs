@@ -11,6 +11,7 @@ use iced::keyboard::{self, Key, Modifiers};
 use iced::{Event, Rectangle, mouse};
 
 use super::geometry::{pixel_to_cell, pixel_to_point};
+use super::scrollbar::{self, Bar};
 use super::{RightClick, TerminalOutput};
 use crate::search::StablePoint;
 use crate::{
@@ -28,6 +29,7 @@ pub struct Context<'a> {
     pub focused: bool,
     pub bounds: Rectangle,
     pub grid: GridSize,
+    pub scrollbar_margin: Option<f32>,
     pub cursor: mouse::Cursor,
     /// What a right-click the program does not take does (see [`super::RIGHT_CLICK`]).
     pub right_click: RightClick,
@@ -149,6 +151,11 @@ pub struct InputState {
     modifiers: Modifiers,
     hover: Option<Hyperlink>,
     hover_cell: Option<Point>,
+    /// Grab offset within the thumb while a scrollbar drag is held.
+    thumb_drag: Option<f32>,
+    /// Pointer hover state used to show and emphasise the scrollbar.
+    over_pane: bool,
+    over_bar: bool,
     /// Local selection drag in progress: an anchor pinned to the content the press landed on
     /// (see [`stable_at`]) and whether the mouse has moved yet.
     drag: Option<(StablePoint, bool)>,
@@ -320,6 +327,51 @@ impl InputState {
         self.hover.is_some() && link_modifier(self.modifiers)
     }
 
+    pub fn over_pane(&self) -> bool {
+        self.over_pane
+    }
+
+    pub fn over_bar(&self) -> bool {
+        self.over_bar
+    }
+
+    pub fn thumb_dragging(&self) -> bool {
+        self.thumb_drag.is_some()
+    }
+
+    /// Update the pointer flags and return the current bar and whether it is shown. The terminal
+    /// lock is released before the caller does any input handling.
+    fn pointer_bar(&mut self, ctx: &Context<'_>, pos: iced::Point) -> (bool, Option<Bar>, bool) {
+        // Keep the pointer position even without a bar, so output that adds history while the
+        // pointer is still can show it on the next redraw. Without a bar these transitions do not
+        // ask for a redraw and input keeps its old behaviour.
+        let over_pane = ctx.cursor.is_over(ctx.bounds);
+        if !over_pane && !self.over_pane && !self.over_bar && self.thumb_drag.is_none() {
+            return (false, None, false);
+        }
+        if ctx.scrollbar_margin.is_none() {
+            self.over_pane = over_pane;
+            self.over_bar = false;
+            return (false, None, false);
+        }
+        let size = ctx.bounds.size();
+        let term = ctx.term.lock();
+        let bar = scrollbar::bar_for(&term, size, ctx.scrollbar_margin);
+        let Some(bar) = bar else {
+            let changed = self.over_bar;
+            self.over_pane = over_pane;
+            self.over_bar = false;
+            return (changed, None, false);
+        };
+        let shown =
+            term.term().grid().display_offset() > 0 || over_pane || self.thumb_drag.is_some();
+        let over_bar = shown && bar.hit(pos, size).is_some();
+        let changed = self.over_pane != over_pane || self.over_bar != over_bar;
+        self.over_pane = over_pane;
+        self.over_bar = over_bar;
+        (changed, Some(bar), shown)
+    }
+
     pub fn handle(
         &mut self,
         ctx: &Context<'_>,
@@ -341,6 +393,7 @@ impl InputState {
             self.next_step = None;
             ctx.term.lock().set_hold_view(false);
         }
+        let thumb_drag_ended = unfocused && self.thumb_drag.take().is_some();
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
                 let was = self.link_armed();
@@ -439,12 +492,29 @@ impl InputState {
                 // The pointer left the pane: whatever edge it was over, nothing scrolls to now.
                 self.edge = None;
                 self.next_step = None;
+                let bar_was_shown = if ctx.scrollbar_margin.is_some() {
+                    let term = ctx.term.lock();
+                    let bar = scrollbar::bar_for(&term, ctx.bounds.size(), ctx.scrollbar_margin);
+                    bar.is_some()
+                        && (term.term().grid().display_offset() > 0
+                            || self.over_pane
+                            || self.thumb_drag.is_some())
+                } else {
+                    false
+                };
+                let pointer_changed = bar_was_shown && (self.over_pane || self.over_bar);
+                self.over_pane = false;
+                self.over_bar = false;
                 Effect {
-                    redraw: self.hover.take().is_some(),
+                    redraw: pointer_changed || self.hover.take().is_some(),
                     ..Effect::NONE
                 }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => self.wheel(ctx, *delta, out),
+            Event::Window(iced::window::Event::Unfocused) => Effect {
+                redraw: thumb_drag_ended,
+                ..Effect::NONE
+            },
             Event::Window(iced::window::Event::RedrawRequested(now)) => self.edge_scroll(ctx, *now),
             _ => Effect::NONE,
         }
@@ -543,6 +613,34 @@ impl InputState {
         let Some(pos) = ctx.cursor.position_in(ctx.bounds) else {
             return Effect::NONE;
         };
+        if button == mouse::Button::Left {
+            // A press derives the hover state too: a press in the right edge must not depend on a
+            // preceding CursorMoved event. This check stays ahead of links, mouse reporting and
+            // selection, and does not touch any of their state.
+            let (_, bar, shown) = self.pointer_bar(ctx, pos);
+            if shown && let Some(hit) = bar.as_ref().and_then(|bar| bar.hit(pos, ctx.bounds.size()))
+            {
+                self.hover = None;
+                self.hover_cell = None;
+                let mut term = ctx.term.lock();
+                match hit {
+                    scrollbar::Hit::Thumb { grab } => {
+                        self.thumb_drag = Some(grab);
+                    }
+                    scrollbar::Hit::Above | scrollbar::Hit::Below => {
+                        self.thumb_drag = None;
+                        let rows = term.term().grid().screen_lines();
+                        let page = i32::try_from(rows.saturating_sub(1)).unwrap_or(i32::MAX);
+                        term.scroll(if matches!(hit, scrollbar::Hit::Above) {
+                            page
+                        } else {
+                            -page
+                        });
+                    }
+                }
+                return Effect::REDRAW;
+            }
+        }
         let mut term = ctx.term.lock();
         let mode = term.mode();
         let cell = pixel_to_cell(pos, ctx.grid);
@@ -669,6 +767,16 @@ impl InputState {
         button: mouse::Button,
         out: &mut Vec<TerminalOutput>,
     ) -> Effect {
+        if button == mouse::Button::Left && self.thumb_drag.take().is_some() {
+            if let Some(abs) = ctx.cursor.position() {
+                let rel = abs - ctx.bounds.position();
+                let _ = self.pointer_bar(ctx, iced::Point::new(rel.x, rel.y));
+            } else {
+                self.over_pane = false;
+                self.over_bar = false;
+            }
+            return Effect::REDRAW;
+        }
         let mut term = ctx.term.lock();
         if let Some((b, cell)) = self.reported.take() {
             // Letting go of a reported button ends whatever hold a mode switch left behind.
@@ -704,6 +812,53 @@ impl InputState {
         };
         let pos = abs - ctx.bounds.position();
         let pos = iced::Point::new(pos.x, pos.y);
+        if let Some(grab) = self.thumb_drag {
+            // A thumb drag uses the absolute pointer position, including outside the pane. Check
+            // that the bar still exists on every move before applying the inverse geometry.
+            let over_pane = ctx.cursor.is_over(ctx.bounds);
+            let size = ctx.bounds.size();
+            let mut term = ctx.term.lock();
+            let bar = scrollbar::bar_for(&term, size, ctx.scrollbar_margin);
+            let over_bar = bar.as_ref().is_some_and(|bar| bar.hit(pos, size).is_some());
+            self.over_pane = over_pane;
+            self.over_bar = over_bar;
+            let Some(bar) = bar else {
+                self.thumb_drag = None;
+                self.hover = None;
+                self.hover_cell = None;
+                return Effect {
+                    redraw: true,
+                    capture: true,
+                    ..Effect::NONE
+                };
+            };
+            let history = term.term().grid().history_size();
+            let target = bar.offset_for(pos.y - grab, history);
+            let current = term.term().grid().display_offset();
+            let changed = target != current;
+            if changed {
+                let delta = (target as i64 - current as i64)
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                    as i32;
+                term.scroll(delta);
+            }
+            self.hover = None;
+            self.hover_cell = None;
+            return Effect {
+                redraw: changed,
+                capture: true,
+                ..Effect::NONE
+            };
+        }
+        let (pointer_changed, _, shown) = self.pointer_bar(ctx, pos);
+        let bar_hover = shown && self.over_bar;
+        let hover_changed = if bar_hover {
+            self.hover_cell = None;
+            self.hover.take().is_some()
+        } else {
+            false
+        };
+        let redraw_hover = pointer_changed || hover_changed;
         if let Some((b, last)) = self.reported {
             let cell = pixel_to_cell(pos, ctx.grid);
             if cell != last {
@@ -711,7 +866,10 @@ impl InputState {
                 let mode = ctx.term.lock().mode();
                 self.report(b, MouseKind::Drag, cell, mode, out);
             }
-            return Effect::CAPTURE;
+            return Effect {
+                redraw: redraw_hover,
+                ..Effect::CAPTURE
+            };
         }
         if let Some((anchor, started)) = self.drag {
             let mut term = ctx.term.lock();
@@ -725,7 +883,10 @@ impl InputState {
                 self.edge = None;
                 self.next_step = None;
                 term.set_hold_view(false);
-                return Effect::CAPTURE;
+                return Effect {
+                    redraw: redraw_hover,
+                    ..Effect::CAPTURE
+                };
             }
             // Decide the edge before the "nothing moved" return: the press cell is clamped to the
             // first row, so a press at the pane's top and a drag straight above it have the same
@@ -756,7 +917,10 @@ impl InputState {
             let point = point_in(term.term().grid(), pos, ctx.grid);
             let anchor_now = anchor_point(&term, anchor);
             if !started && point == anchor_now {
-                return Effect::CAPTURE;
+                return Effect {
+                    redraw: redraw_hover,
+                    ..Effect::CAPTURE
+                };
             }
             let mut sel = Selection::start(anchor_now);
             sel.update(point);
@@ -766,7 +930,17 @@ impl InputState {
             self.drag = Some((anchor, true));
             return Effect::REDRAW;
         }
-        self.update_hover(ctx, pos)
+        if bar_hover {
+            return Effect {
+                redraw: redraw_hover,
+                ..Effect::NONE
+            };
+        }
+        let effect = self.update_hover(ctx, pos);
+        Effect {
+            redraw: effect.redraw || pointer_changed,
+            ..effect
+        }
     }
 
     /// One step of an edge drag (see [`Edge`]) at the instant `now` its [`frame`] event carries:
@@ -955,12 +1129,16 @@ mod tests {
             drag: Some((StablePoint { line: 0, col: 0 }, true)),
             reported: Some((MouseButton::Left, (1, 1))),
             last_click: Some((Instant::now(), Point::default(), 2)),
+            thumb_drag: Some(4.0),
+            over_pane: true,
+            over_bar: true,
             ..InputState::default()
         };
         st.reset();
         assert_eq!(st.modifiers, Modifiers::SHIFT);
         assert!(st.hover.is_none() && st.drag.is_none() && st.reported.is_none());
         assert!(st.last_click.is_none());
+        assert!(st.thumb_drag.is_none() && !st.over_pane && !st.over_bar);
     }
 
     fn filled(rows: u16) -> Terminal {
@@ -1114,6 +1292,7 @@ mod tests {
             focused: true,
             bounds: Rectangle::new(iced::Point::new(10.0, 20.0), iced::Size::new(320.0, 384.0)),
             grid,
+            scrollbar_margin: Some(2.0),
             cursor: mouse::Cursor::Available(at),
             right_click,
         }
@@ -1481,6 +1660,7 @@ mod tests {
             focused: true,
             bounds: Rectangle::new(iced::Point::ORIGIN, iced::Size::new(320.0, 384.0)),
             grid,
+            scrollbar_margin: None,
             cursor: mouse::Cursor::Unavailable,
             right_click: RightClick::CopyOrMenu,
         };
@@ -1526,6 +1706,7 @@ mod tests {
             focused: true,
             bounds: Rectangle::new(iced::Point::ORIGIN, iced::Size::new(320.0, 384.0)),
             grid,
+            scrollbar_margin: None,
             cursor: mouse::Cursor::Unavailable,
             right_click: RightClick::CopyOrMenu,
         };
@@ -1600,6 +1781,7 @@ mod tests {
             focused: true,
             bounds: Rectangle::new(iced::Point::new(10.0, 20.0), iced::Size::new(480.0, 480.0)),
             grid: view,
+            scrollbar_margin: None,
             cursor: mouse::Cursor::Available(at),
             right_click: RightClick::CopyOrMenu,
         };
@@ -2195,5 +2377,249 @@ mod tests {
             !d.holds(),
             "a program taking the mouse mid-drag gets the view back even when the drag never crossed an edge"
         );
+    }
+
+    fn thumb_point() -> iced::Point {
+        iced::Point::new(325.0, 380.0)
+    }
+
+    fn track_top() -> iced::Point {
+        iced::Point::new(325.0, 22.0)
+    }
+
+    fn track_bottom() -> iced::Point {
+        iced::Point::new(325.0, 400.0)
+    }
+
+    #[test]
+    fn dragging_the_thumb_scrolls_the_history() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        let thumb = thumb_point();
+        d.at(thumb, &move_to(thumb));
+        d.at(thumb, &left_press());
+        let top = track_top();
+        d.at(top, &move_to(top));
+        let history = feathercritty::grid::Dimensions::history_size(term.lock().term().grid());
+        assert_eq!(d.offset(), history);
+        let bottom = track_bottom();
+        d.at(bottom, &move_to(bottom));
+        assert_eq!(d.offset(), 0);
+    }
+
+    #[test]
+    fn releasing_the_thumb_ends_the_drag() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        let thumb = thumb_point();
+        d.at(thumb, &move_to(thumb));
+        d.at(thumb, &left_press());
+        let top = track_top();
+        d.at(top, &move_to(top));
+        let scrolled = d.offset();
+        d.at(top, &left_release());
+        let bottom = track_bottom();
+        d.at(bottom, &move_to(bottom));
+        assert_eq!(d.offset(), scrolled);
+    }
+
+    #[test]
+    fn a_thumb_drag_follows_the_pointer_outside_the_pane() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        let thumb = thumb_point();
+        d.at(thumb, &move_to(thumb));
+        d.at(thumb, &left_press());
+        let outside = iced::Point::new(500.0, -100.0);
+        d.at(outside, &move_to(outside));
+        let history = feathercritty::grid::Dimensions::history_size(term.lock().term().grid());
+        assert_eq!(d.offset(), history);
+        let outside = iced::Point::new(500.0, 500.0);
+        d.at(outside, &move_to(outside));
+        assert_eq!(d.offset(), 0);
+    }
+
+    #[test]
+    fn a_press_on_the_track_pages_towards_the_pointer() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        let above = iced::Point::new(325.0, 120.0);
+        d.at(above, &move_to(above));
+        d.at(above, &left_press());
+        assert_eq!(d.offset(), 23);
+        let below = iced::Point::new(325.0, 390.0);
+        d.at(below, &move_to(below));
+        d.at(below, &left_press());
+        assert_eq!(d.offset(), 0);
+    }
+
+    #[test]
+    fn a_bar_press_selects_nothing_and_reports_nothing() {
+        fn check(reporting: bool) {
+            let mut t = filled(24);
+            if reporting {
+                t.feed(b"\x1b[?1000h");
+            }
+            let term = shared(t);
+            select_first_word(&term);
+            let before = term.lock().selection().unwrap().bounds();
+            let mut st = InputState::default();
+            let mut clip = TestClipboard::default();
+            let mut out = Vec::new();
+            let at = thumb_point();
+            let effect = st.handle(
+                &ctx_at(&term, at, RightClick::CopyOrMenu),
+                &left_press(),
+                &mut clip,
+                &mut out,
+            );
+            assert_eq!(effect, Effect::REDRAW);
+            assert!(out.is_empty());
+            assert_eq!(term.lock().selection().unwrap().bounds(), before);
+            assert!(!term.lock().hold_view());
+            assert!(st.last_click.is_none());
+        }
+        check(false);
+        check(true);
+    }
+
+    #[test]
+    fn no_bar_on_the_alternate_screen() {
+        let mut t = filled(24);
+        t.feed(b"\x1b[?1049h");
+        let term = shared(t);
+        let mut d = Drag::new(&term);
+        let at = thumb_point();
+        d.at(at, &left_press());
+        assert!(d.st.drag.is_some());
+        assert_eq!(d.offset(), 0);
+    }
+
+    #[test]
+    fn a_pane_without_history_gives_the_press_to_selection() {
+        let term = shared(Terminal::new(
+            GridSize {
+                cols: 40,
+                rows: 24,
+                cell_width: 8.0,
+                cell_height: 16.0,
+                scale: 1.0,
+            },
+            1000,
+        ));
+        let mut d = Drag::new(&term);
+        let at = thumb_point();
+        d.at(at, &left_press());
+        assert!(d.st.drag.is_some());
+        assert_eq!(d.offset(), 0);
+    }
+
+    #[test]
+    fn losing_focus_ends_a_thumb_drag() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        let thumb = thumb_point();
+        d.at(thumb, &move_to(thumb));
+        d.at(thumb, &left_press());
+        let top = track_top();
+        d.at(top, &move_to(top));
+        let scrolled = d.offset();
+        d.at(top, &Event::Window(iced::window::Event::Unfocused));
+        let bottom = track_bottom();
+        d.at(bottom, &move_to(bottom));
+        assert_eq!(d.offset(), scrolled);
+    }
+
+    #[test]
+    fn releasing_the_thumb_redraws() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        let thumb = thumb_point();
+        d.at(thumb, &move_to(thumb));
+        d.at(thumb, &left_press());
+        let outside = iced::Point::new(500.0, 500.0);
+        let effect = d.at(outside, &left_release());
+        assert!(effect.redraw && effect.capture);
+        assert!(!d.st.over_pane());
+        assert!(!d.st.over_bar());
+        assert_eq!(d.offset(), 0);
+    }
+
+    #[test]
+    fn a_pointer_elsewhere_changes_nothing() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        let outside = iced::Point::new(500.0, 500.0);
+        let effect = d.at(outside, &move_to(outside));
+        assert_eq!(effect, Effect::NONE);
+        assert!(!d.st.over_pane() && !d.st.over_bar());
+
+        let inside = cell(10.0);
+        let effect = d.at(inside, &move_to(inside));
+        assert!(effect.redraw);
+        let inside = cell(11.0);
+        let effect = d.at(inside, &move_to(inside));
+        assert_eq!(effect, Effect::NONE);
+        let effect = d.at(outside, &move_to(outside));
+        assert!(effect.redraw);
+    }
+
+    #[test]
+    fn pressing_the_thumb_does_not_move_it() {
+        let probe = filled(24);
+        let history = feathercritty::grid::Dimensions::history_size(probe.term().grid());
+        let bar = scrollbar::layout(iced::Size::new(320.0, 384.0), 24, history, 0, 2.0).unwrap();
+        let scroll_from_grab = |grab: f32| {
+            let term = shared(filled(24));
+            let at = iced::Point::new(
+                10.0 + bar.thumb.x + bar.thumb.width / 2.0,
+                20.0 + bar.thumb.y + grab,
+            );
+            let mut d = Drag::new(&term);
+            d.at(at, &move_to(at));
+            d.at(at, &left_press());
+            d.at(at, &move_to(at));
+            assert_eq!(d.offset(), 0);
+            let up = iced::Point::new(at.x, at.y - 10.0);
+            d.at(up, &move_to(up));
+            d.offset()
+        };
+        let near_top = scroll_from_grab(1.0);
+        let near_bottom = scroll_from_grab(bar.thumb.height - 1.0);
+        assert!(near_top > 0);
+        assert_eq!(near_top, near_bottom);
+    }
+
+    #[test]
+    fn a_thumb_drag_ends_when_the_bar_goes_away() {
+        let term = shared(filled(24));
+        let mut d = Drag::new(&term);
+        let thumb = thumb_point();
+        d.at(thumb, &move_to(thumb));
+        d.at(thumb, &left_press());
+        term.lock().feed(b"\x1b[?1049h");
+        let at = track_top();
+        let effect = d.at(at, &move_to(at));
+        assert!(!d.st.thumb_dragging());
+        assert!(effect.redraw);
+        let before = d.offset();
+        let bottom = track_bottom();
+        d.at(bottom, &move_to(bottom));
+        assert_eq!(d.offset(), before);
+    }
+
+    #[test]
+    fn without_a_margin_the_right_edge_selects() {
+        let term = shared(filled(24));
+        let at = thumb_point();
+        let mut ctx = ctx_at(&term, at, RightClick::CopyOrMenu);
+        ctx.scrollbar_margin = None;
+        let mut st = InputState::default();
+        let mut clip = TestClipboard::default();
+        let mut out = Vec::new();
+        st.handle(&ctx, &left_press(), &mut clip, &mut out);
+        assert!(st.drag.is_some());
+        assert!(!st.thumb_dragging());
+        assert!(out.is_empty());
     }
 }

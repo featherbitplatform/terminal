@@ -217,6 +217,7 @@ fn start_widget_io(workload: &str) {
             font: Font::MONOSPACE,
             font_size: FONT_SIZE,
             accent: None,
+            scrollbar_margin: None,
             focused: true,
             background_opacity: 1.0,
             scale: 1.0,

@@ -10,6 +10,7 @@ mod features;
 mod geometry;
 mod images;
 mod input;
+mod scrollbar;
 mod shaped;
 
 use std::borrow::Cow;
@@ -20,10 +21,11 @@ use fbterm_config::Rgb;
 use feathercritty::grid::RowReader;
 use feathercritty::term::cell::{Cell, Hyperlink};
 use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer::{Quad, Renderer as _};
 use iced::advanced::text::{self, Paragraph as _};
 use iced::advanced::widget::{self, Widget};
 use iced::advanced::{Clipboard, Shell, renderer};
-use iced::{Element, Event, Font, Length, Pixels, Rectangle, Size, mouse};
+use iced::{Border, Element, Event, Font, Length, Pixels, Rectangle, Size, mouse};
 
 use crate::palette::ColorScheme;
 use crate::{GridSize, SearchMatch, SearchPattern, SharedTerminal};
@@ -45,6 +47,9 @@ pub struct TerminalStyle {
     pub features: FontFeatures,
     /// When set, a 1 px border in this color (e.g. the active pane of a split).
     pub accent: Option<Rgb>,
+    /// `None` disables the scrollbar. `Some(m)` floats it `m` logical pixels from the pane's
+    /// right edge without changing the grid.
+    pub scrollbar_margin: Option<f32>,
     /// Keyboard input goes to the terminal and the cursor is solid only when focused.
     pub focused: bool,
     /// Opacity of the default background, `0.0` to `1.0`. Cells with their own background, the
@@ -393,6 +398,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TerminalView<'_, 
             focused: self.style.focused,
             bounds,
             grid,
+            scrollbar_margin: self.style.scrollbar_margin,
             cursor,
             right_click: RIGHT_CLICK,
         };
@@ -422,10 +428,16 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TerminalView<'_, 
         _viewport: &Rectangle,
         _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<State>();
+        if state.input.thumb_dragging() {
+            return mouse::Interaction::Idle;
+        }
         if !cursor.is_over(layout.bounds()) {
             return mouse::Interaction::None;
         }
-        let state = tree.state.downcast_ref::<State>();
+        if state.input.over_bar() {
+            return mouse::Interaction::Idle;
+        }
         if state.input.link_armed() {
             mouse::Interaction::Pointer
         } else {
@@ -445,7 +457,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TerminalView<'_, 
     ) {
         let state = tree.state.downcast_ref::<State>();
         let Some(m) = state.measured else { return };
+        let bounds = layout.bounds();
         let mut cache = state.cache.borrow_mut();
+        let mut scrollbar_thumb = None;
         {
             let term = self.term.lock();
             // Pictures are laid out with the grid the terminal itself reports: its cell size and its
@@ -472,6 +486,18 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TerminalView<'_, 
                 // that holds the freed picture. Terminal-then-store is the allowed lock order.
                 store_generation: crate::images::store().generation(term.image_owner()),
             };
+            let bar = scrollbar::bar_for(&term, bounds.size(), self.style.scrollbar_margin);
+            if let Some(bar) = bar {
+                let shown = term.term().grid().display_offset() > 0
+                    || state.input.over_pane()
+                    || state.input.thumb_dragging();
+                if shown {
+                    scrollbar_thumb = Some((
+                        bar.thumb,
+                        state.input.over_bar() || state.input.thumb_dragging(),
+                    ));
+                }
+            }
             // A frame that left a picture waiting is rebuilt instead of reused: the store has had
             // its chance to answer since (its `wake` hook is what asked for this redraw).
             let stale = cache
@@ -515,6 +541,26 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for TerminalView<'_, 
                 self.style.background_opacity,
                 &mut state.shapes.borrow_mut(),
             );
+        }
+        if let Some((thumb, active)) = scrollbar_thumb {
+            let foreground = self.style.scheme.foreground;
+            let colour = iced::Color::from_rgb8(foreground.r, foreground.g, foreground.b)
+                .scale_alpha(if active { 0.6 } else { 0.35 });
+            let quad = Quad {
+                bounds: Rectangle::new(
+                    iced::Point::new(bounds.x + thumb.x, bounds.y + thumb.y),
+                    Size::new(thumb.width, thumb.height),
+                ),
+                border: Border {
+                    radius: (scrollbar::WIDTH / 2.0).into(),
+                    ..Border::default()
+                },
+                snap: true,
+                ..Quad::default()
+            };
+            // A layer of its own, opened last, keeps the thumb above both text and pictures. No
+            // layer is opened for a hidden bar or a pane without one.
+            renderer.with_layer(bounds, |r| r.fill_quad(quad, colour));
         }
     }
 }
@@ -620,6 +666,7 @@ mod tests {
             font_size: 14.0,
             features: FontFeatures::default(),
             accent: None,
+            scrollbar_margin: None,
             focused: true,
             background_opacity: 1.0,
             scale,
